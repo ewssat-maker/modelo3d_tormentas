@@ -11,6 +11,15 @@ def correr(radares=("RMA11", "RMA20", "RMA7"), usar_satelite=True):
             cs, meta = fuentes.celdas_meta(rd)
         except Exception as e:
             resultado["radares"][rd] = {"error": f"celdas: {e}", "celdas": []}; continue
+        # Si la última imagen analizada por el seguimiento es vieja (p. ej. quedó trabado desde anoche), esas celdas ya no existen: no se modelan.
+        try:
+            uf = meta.get("ultimo_frame")
+            edad_img = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(str(uf).replace("Z", "+00:00"))).total_seconds() / 60 if uf else None
+        except Exception:
+            edad_img = None
+        meta["edad_imagen_min"] = None if edad_img is None else round(edad_img)
+        if edad_img is None or edad_img > 30:
+            cs = []; meta["descartadas_por_imagen_vieja"] = True
         cs = sorted(cs, key=lambda c: -(c.get("max_dbz") or 0))[:15]     # las 15 más intensas
         salida, hsat, aviso_sat, cmi = [], None, None, None
         if usar_satelite and cs:
