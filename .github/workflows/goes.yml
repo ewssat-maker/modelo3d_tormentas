@@ -9,7 +9,7 @@ concurrency:
 jobs:
   correr:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 25   # toda la Argentina: más datos por cuadro
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -10,8 +10,11 @@ Variables: BACKEND_URL, MODELO3D_TOKEN (o GOES_TOKEN), GOES_CUADROS (cuántos cu
 import os, re, io, sys, json, base64, datetime as dt, numpy as np, requests
 
 BACKEND = os.environ.get("BACKEND_URL", "https://metricmoisture-backend.onrender.com").rstrip("/")
-# Región: cubre Salta, Jujuy, Tucumán y Catamarca con un margen
-LAT_MIN, LAT_MAX, LON_MIN, LON_MAX = -29.8, -21.6, -69.4, -62.0
+# Región: toda la Argentina continental (de La Quiaca a Tierra del Fuego) con un margen.
+# Se puede cambiar sin tocar el código: GOES_REGION="lat_min,lat_max,lon_min,lon_max" (antes solo el NOA: -29.8,-21.6,-69.4,-62.0)
+LAT_MIN, LAT_MAX, LON_MIN, LON_MAX = [float(x) for x in os.environ.get("GOES_REGION", "-55.3,-21.5,-73.8,-53.3").split(",")]
+# Tope de peso de cada PNG: si una imagen lo supera se reduce de a poco la resolución (el backend acepta hasta 5 MB)
+PNG_MAX = int(os.environ.get("GOES_PNG_MAX", "1400000"))
 
 # Paletas: (valor, color). IR y vapor de agua en °C de temperatura de brillo.
 PALETA_IR = [(-90, "#2b0a3d"), (-80, "#ffffff"), (-70, "#d946ef"), (-65, "#ef4444"), (-60, "#f97316"), (-55, "#facc15"),
@@ -19,9 +22,10 @@ PALETA_IR = [(-90, "#2b0a3d"), (-80, "#ffffff"), (-70, "#d946ef"), (-65, "#ef444
 PALETA_VA = [(-80, "#ffffff"), (-70, "#7dd3fc"), (-60, "#2563eb"), (-50, "#38bdf8"), (-40, "#bde5f5"), (-30, "#f3ead0"),
              (-20, "#e2b45a"), (-10, "#9a6420"), (0, "#4a2a06")]
 BANDAS = {
-    "ir":  {"canal": "C13", "paso": 0.02, "unidad": "°C", "paleta": PALETA_IR, "n": 6, "nombre": "Infrarrojo (10,3 µm)"},
-    "va":  {"canal": "C08", "paso": 0.02, "unidad": "°C", "paleta": PALETA_VA, "n": 6, "nombre": "Vapor de agua (6,2 µm)"},
-    "vis": {"canal": "C02", "paso": 0.01, "unidad": "",   "paleta": None,       "n": 4, "nombre": "Visible (0,64 µm)"},
+    # paso en grados: con toda la Argentina, 0,035° (~3,5 km) en IR/vapor y 0,025° (~2,5 km) en el visible
+    "ir":  {"canal": "C13", "paso": 0.035, "unidad": "°C", "paleta": PALETA_IR, "n": 6, "nombre": "Infrarrojo (10,3 µm)"},
+    "va":  {"canal": "C08", "paso": 0.035, "unidad": "°C", "paleta": PALETA_VA, "n": 6, "nombre": "Vapor de agua (6,2 µm)"},
+    "vis": {"canal": "C02", "paso": 0.025, "unidad": "",   "paleta": None,       "n": 4, "nombre": "Visible (0,64 µm)"},
 }
 
 # ---------------------------------------------------------------- navegación GOES-R (lat/lon -> ángulos de barrido)
@@ -112,9 +116,14 @@ def imagen_visible(refl, lat2d, lon2d, ts):
     return out
 
 def a_png(arr):
+    """PNG; si pesa más que PNG_MAX se achica un 20 % por vez (mismos límites geográficos, menos píxeles)."""
     from PIL import Image
-    b = io.BytesIO(); Image.fromarray(arr, "LA" if arr.shape[-1] == 2 else "RGBA").save(b, "PNG", optimize=True)
-    return b.getvalue()
+    im = Image.fromarray(arr, "LA" if arr.shape[-1] == 2 else "RGBA")
+    while True:
+        b = io.BytesIO(); im.save(b, "PNG", optimize=True)
+        if b.tell() <= PNG_MAX or im.width < 300:
+            return b.getvalue()
+        im = im.resize((int(im.width * 0.8), int(im.height * 0.8)), Image.LANCZOS)
 
 def generar(ds, banda, ts):
     """PNG (bytes) y metadatos de un cuadro. None si no corresponde (p. ej. visible de noche)."""
@@ -126,10 +135,12 @@ def generar(ds, banda, ts):
         leyenda = [[0, "#000000"], [1, "#ffffff"]]
     else:
         arr = colorear(v - 273.15, cfg["paleta"]); leyenda = cfg["paleta"]
-    h, w = arr.shape[:2]
+    png = a_png(arr)
+    from PIL import Image
+    w, h = Image.open(io.BytesIO(png)).size
     meta = {"banda": banda, "canal": cfg["canal"], "nombre": cfg["nombre"], "unidad": cfg["unidad"], "w": w, "h": h,
             "bounds": [[LAT_MIN, LON_MIN], [LAT_MAX, LON_MAX]], "leyenda": [[a, b] for a, b in leyenda]}
-    return a_png(arr), meta
+    return png, meta
 
 # ---------------------------------------------------------------- envío
 def _tok(): return os.environ.get("GOES_TOKEN") or os.environ.get("MODELO3D_TOKEN", "")
