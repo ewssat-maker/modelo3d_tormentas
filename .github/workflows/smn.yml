@@ -1,0 +1,21 @@
+name: smn-radar-respaldo
+on:
+  # Solo hace falta mientras WebMet no responde. Se dispara a mano o desde un job de cron-job.org (workflow_dispatch) que se enciende durante la caída.
+  workflow_dispatch: {}
+concurrency:
+  group: smn-radar-respaldo
+  cancel-in-progress: false
+jobs:
+  correr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install playwright requests
+      - run: playwright install --with-deps chromium
+      - run: python modelo3d/smn_radar.py
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          MODELO3D_TOKEN: ${{ secrets.MODELO3D_TOKEN }}
