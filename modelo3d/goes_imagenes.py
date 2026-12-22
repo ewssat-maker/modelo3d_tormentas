@@ -30,7 +30,8 @@ BANDAS = {
     "va":  {"canal": "C08", "paso": 0.035, "unidad": "°C", "paleta": PALETA_VA, "n": 6, "nombre": "Vapor de agua (6,2 µm)"},
     "vis": {"canal": "C02", "paso": 0.025, "unidad": "",   "paleta": None,       "n": 4, "nombre": "Visible (0,64 µm)"},
     # tope: producto derivado de NOAA (cada 10 min, ~10 km de resolución); sin nube = transparente
-    "tope": {"canal": "ACHAF", "producto": "ABI-L2-ACHAF", "variable": "HT", "paso": 0.05, "unidad": "km", "paleta": PALETA_TOPE,
+    # nitidez: la altura de NOAA (10 km) se combina con el infrarrojo C13 del mismo barrido (2 km): ver tope_nitido()
+    "tope": {"canal": "ACHAF", "producto": "ABI-L2-ACHAF", "variable": "HT", "paso": 0.035, "unidad": "km", "paleta": PALETA_TOPE,
              "n": 6, "nombre": "Altura del tope nuboso"},
 }
 
@@ -131,12 +132,60 @@ def a_png(arr):
             return b.getvalue()
         im = im.resize((int(im.width * 0.8), int(im.height * 0.8)), Image.LANCZOS)
 
-def generar(ds, banda, ts):
+def _caja(a, r):
+    """Promedio móvil (2r+1)×(2r+1) que ignora los NaN (solo numpy)."""
+    ok = np.isfinite(a); v = np.where(ok, a, 0.0)
+    def suma(m):
+        c = np.pad(m, r + 1, mode="constant").cumsum(0).cumsum(1)
+        k = 2 * r + 1
+        return c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]
+    n = suma(ok.astype("float64"))[:a.shape[0], :a.shape[1]]; s_ = suma(v)[:a.shape[0], :a.shape[1]]
+    return s_, n
+
+
+def tope_nitido(ht_m, bt_k, paso):
+    """Altura del tope (km) con el detalle del infrarrojo.
+    1) La altura de NOAA (ACHA, 10 km) se suaviza: da el valor de fondo correcto, sin escalones.
+    2) Con los píxeles nublados se ajusta, para esta imagen, la relación temperatura del IR → altura (mediana por grado).
+    3) Al fondo se le suma el detalle fino del IR: (altura según el IR en el píxel) − (altura según el IR suavizado).
+    4) El borde de la nube sale del infrarrojo suavizado, no de los cuadrados de 10 km."""
+    r = max(1, int(round(0.09 / paso)))                       # ~10 km
+    km = ht_m / 1000.0
+    s_, n = _caja(km, r); fondo = np.where(n > 0, s_ / np.maximum(n, 1), np.nan)
+    frac = n / float((2 * r + 1) ** 2)
+    sb, nb = _caja(bt_k, r); bt_s = np.where(nb > 0, sb / np.maximum(nb, 1), np.nan)
+    # relación IR → altura de esta imagen
+    ok = np.isfinite(km) & np.isfinite(bt_k)
+    if ok.sum() < 200:
+        return np.where(frac >= 0.5, fondo, np.nan)
+    b = np.clip(np.rint(bt_k[ok]), 180, 320).astype(int); h = km[ok]
+    xs = np.arange(180, 321); med = np.full(xs.size, np.nan)
+    for i, t in enumerate(xs):
+        sel = h[b == t]
+        if sel.size >= 8: med[i] = np.median(sel)
+    v = np.isfinite(med)
+    if v.sum() < 5:
+        return np.where(frac >= 0.5, fondo, np.nan)
+    med = np.interp(xs, xs[v], med[v])
+    med = np.maximum.accumulate(med[::-1])[::-1]          # más frío = más alto (nunca al revés)
+    f = lambda t: np.interp(np.clip(t, 180, 320), xs, med)
+    detalle = np.where(np.isfinite(bt_k) & np.isfinite(bt_s), f(bt_k) - f(bt_s), 0.0)
+    out = fondo + detalle
+    nube = (frac >= 0.5) | (np.isfinite(km) & np.isfinite(bt_k) & (f(bt_k) > 7))   # topes fríos siempre se muestran
+    out = np.where(nube, np.clip(out, 0, 20), np.nan)
+    return out
+
+
+def generar(ds, banda, ts, ds_ir=None):
     """PNG (bytes) y metadatos de un cuadro. None si no corresponde (p. ej. visible de noche)."""
     cfg = BANDAS[banda]
     v, lat2d, lon2d = recorte(ds, cfg["paso"], cfg.get("variable", "CMI"))
     if banda == "tope":
-        km = v / 1000.0
+        if ds_ir is not None:
+            bt, _, _ = recorte(ds_ir, cfg["paso"], "CMI")
+            km = tope_nitido(v, bt, cfg["paso"])
+        else:
+            km = v / 1000.0
         arr = colorear(km, cfg["paleta"]); leyenda = cfg["paleta"]
         # nubes bajas más transparentes para que se vea el mapa; desde 5 km, opacas
         arr[..., 3] = np.where(np.isfinite(km), np.rint(255 * np.clip(0.45 + 0.11 * np.nan_to_num(km), 0.45, 1.0)), 0).astype(np.uint8)
@@ -177,10 +226,18 @@ def correr(bandas=None, n=None, subir=True):
             archivos = listar(fs, cfg["canal"], producto=cfg.get("producto", "ABI-L2-CMIPF"))[-cuantos:]
             ya = existentes(banda) if subir else set()
             nuevos = [(t, k) for t, k in archivos if int(t.timestamp()) not in ya]
+            ir_por_t = {}
+            if banda == "tope" and nuevos:                     # IR C13 del mismo barrido, para la nitidez
+                ir_por_t = {int(t.timestamp()): k for t, k in listar(fs, "C13")}
             hechos = 0
             for ts, key in nuevos:
+                k_ir = ir_por_t.get(int(ts.timestamp()))
                 with xr.open_dataset(fs.open(key), engine="h5netcdf") as ds:
-                    res = generar(ds, banda, ts)
+                    if k_ir:
+                        with xr.open_dataset(fs.open(k_ir), engine="h5netcdf") as ds_ir:
+                            res = generar(ds, banda, ts, ds_ir)
+                    else:
+                        res = generar(ds, banda, ts)
                 if res is None: print(banda, ts.isoformat(), "omitido (sin luz solar)"); continue
                 if subir: enviar(banda, ts, *res)
                 hechos += 1
