@@ -1,11 +1,11 @@
-"""Imágenes del satélite GOES-19 sobre el NOA (Salta, Jujuy, Tucumán y Catamarca): IR, vapor de agua y visible.
+"""Imágenes del satélite GOES-19 sobre el NOA (Salta, Jujuy, Tucumán y Catamarca): IR, vapor de agua, visible y altura del tope nuboso.
 
 Para cada banda toma los últimos archivos ABI-L2-CMIPF del bucket abierto de NOAA, recorta la región, la reproyecta de la geometría del
 satélite a latitud/longitud, la pinta con una paleta y la envía al backend (POST /api/goes/ingreso) como PNG con su georreferencia.
 Solo sube los cuadros que el backend todavía no tiene.
 
 Uso:  python -m modelo3d.goes_imagenes            (todas las bandas)
-      python -m modelo3d.goes_imagenes ir va      (solo algunas)
+      python -m modelo3d.goes_imagenes ir va      (solo algunas: ir, va, vis, tope)
 Variables: BACKEND_URL, MODELO3D_TOKEN (o GOES_TOKEN), GOES_CUADROS (cuántos cuadros por banda, por defecto 6)."""
 import os, re, io, sys, json, base64, datetime as dt, numpy as np, requests
 
@@ -21,11 +21,17 @@ PALETA_IR = [(-90, "#2b0a3d"), (-80, "#ffffff"), (-70, "#d946ef"), (-65, "#ef444
              (-50, "#22c55e"), (-40, "#38bdf8"), (-30, "#bfe6ff"), (-20, "#e5e7eb"), (0, "#9ca3af"), (20, "#4b5563"), (40, "#0b0f14")]
 PALETA_VA = [(-80, "#ffffff"), (-70, "#7dd3fc"), (-60, "#2563eb"), (-50, "#38bdf8"), (-40, "#bde5f5"), (-30, "#f3ead0"),
              (-20, "#e2b45a"), (-10, "#9a6420"), (0, "#4a2a06")]
+# Altura del tope de las nubes (producto ABI-L2-ACHAF, km sobre el nivel del mar)
+PALETA_TOPE = [(0, "#3f3f46"), (2, "#64748b"), (4, "#93c5fd"), (6, "#38bdf8"), (8, "#22c55e"), (10, "#facc15"),
+               (12, "#f97316"), (14, "#ef4444"), (16, "#d946ef"), (18, "#ffffff")]
 BANDAS = {
     # paso en grados: con toda la Argentina, 0,035° (~3,5 km) en IR/vapor y 0,025° (~2,5 km) en el visible
     "ir":  {"canal": "C13", "paso": 0.035, "unidad": "°C", "paleta": PALETA_IR, "n": 6, "nombre": "Infrarrojo (10,3 µm)"},
     "va":  {"canal": "C08", "paso": 0.035, "unidad": "°C", "paleta": PALETA_VA, "n": 6, "nombre": "Vapor de agua (6,2 µm)"},
     "vis": {"canal": "C02", "paso": 0.025, "unidad": "",   "paleta": None,       "n": 4, "nombre": "Visible (0,64 µm)"},
+    # tope: producto derivado de NOAA (cada 10 min, ~10 km de resolución); sin nube = transparente
+    "tope": {"canal": "ACHAF", "producto": "ABI-L2-ACHAF", "variable": "HT", "paso": 0.05, "unidad": "km", "paleta": PALETA_TOPE,
+             "n": 6, "nombre": "Altura del tope nuboso"},
 }
 
 # ---------------------------------------------------------------- navegación GOES-R (lat/lon -> ángulos de barrido)
@@ -42,16 +48,16 @@ def _tiempo_archivo(key):
     m = re.search(r"_s(\d{13})", key)
     return dt.datetime.strptime(m.group(1), "%Y%j%H%M%S").replace(tzinfo=dt.timezone.utc) if m else None
 
-def listar(fs, canal, horas=3):
+def listar(fs, canal, horas=3, producto="ABI-L2-CMIPF"):
     """Archivos de la banda de las últimas horas, del más viejo al más nuevo: [(hora_utc, ruta)]."""
     now = dt.datetime.utcnow(); out = []
     for back in range(horas + 1):
         t = now - dt.timedelta(hours=back)
-        carpeta = f"noaa-goes19/ABI-L2-CMIPF/{t:%Y}/{t.timetuple().tm_yday:03d}/{t:%H}/"
+        carpeta = f"noaa-goes19/{producto}/{t:%Y}/{t.timetuple().tm_yday:03d}/{t:%H}/"
         try: ls = fs.ls(carpeta)
         except FileNotFoundError: continue
         for k in ls:
-            if f"{canal}_G19" in k:
+            if f"{canal}_G19" in k or f"{canal}-M6_G19" in k:
                 ts = _tiempo_archivo(k)
                 if ts: out.append((ts, k))
     return sorted(set(out))
@@ -61,7 +67,7 @@ def malla():
     lats = np.arange(LAT_MAX, LAT_MIN, -1.0)       # se redefine por banda según el paso
     return lats
 
-def recorte(ds, paso):
+def recorte(ds, paso, variable="CMI"):
     """Valores de CMI sobre una grilla regular lat/lon (norte arriba) con el paso dado. Devuelve (matriz, lat2d, lon2d)."""
     proj = ds["goes_imager_projection"]
     P = {"H": float(proj.perspective_point_height + proj.semi_major_axis), "r_eq": float(proj.semi_major_axis),
@@ -77,7 +83,7 @@ def recorte(ds, paso):
     if not ok.any(): raise RuntimeError("la región no cae dentro de la imagen")
     ix = np.where(ok, np.rint(fx), 0).astype(int); iy = np.where(ok, np.rint(fy), 0).astype(int)
     i0, i1, j0, j1 = iy[ok].min(), iy[ok].max() + 1, ix[ok].min(), ix[ok].max() + 1
-    sub = ds["CMI"].isel(y=slice(i0, i1), x=slice(j0, j1)).values.astype("float32")   # solo se descargan los bloques de la región
+    sub = ds[variable].isel(y=slice(i0, i1), x=slice(j0, j1)).values.astype("float32")   # solo se descargan los bloques de la región
     v = sub[iy - i0, ix - j0]; v[~ok] = np.nan
     return v, lat2d, lon2d
 
@@ -128,8 +134,13 @@ def a_png(arr):
 def generar(ds, banda, ts):
     """PNG (bytes) y metadatos de un cuadro. None si no corresponde (p. ej. visible de noche)."""
     cfg = BANDAS[banda]
-    v, lat2d, lon2d = recorte(ds, cfg["paso"])
-    if banda == "vis":
+    v, lat2d, lon2d = recorte(ds, cfg["paso"], cfg.get("variable", "CMI"))
+    if banda == "tope":
+        km = v / 1000.0
+        arr = colorear(km, cfg["paleta"]); leyenda = cfg["paleta"]
+        # nubes bajas más transparentes para que se vea el mapa; desde 5 km, opacas
+        arr[..., 3] = np.where(np.isfinite(km), np.rint(255 * np.clip(0.45 + 0.11 * np.nan_to_num(km), 0.45, 1.0)), 0).astype(np.uint8)
+    elif banda == "vis":
         arr = imagen_visible(v, lat2d, lon2d, ts)
         if arr is None: return None
         leyenda = [[0, "#000000"], [1, "#ffffff"]]
@@ -163,7 +174,7 @@ def correr(bandas=None, n=None, subir=True):
     for banda in (bandas or list(BANDAS)):
         cfg = BANDAS[banda]; cuantos = int(n or os.environ.get("GOES_CUADROS", cfg["n"]))
         try:
-            archivos = listar(fs, cfg["canal"])[-cuantos:]
+            archivos = listar(fs, cfg["canal"], producto=cfg.get("producto", "ABI-L2-CMIPF"))[-cuantos:]
             ya = existentes(banda) if subir else set()
             nuevos = [(t, k) for t, k in archivos if int(t.timestamp()) not in ya]
             hechos = 0
