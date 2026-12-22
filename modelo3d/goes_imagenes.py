@@ -262,12 +262,13 @@ def generar_radar(fs, ts, k13, kprev=None):
     dz = R.reflectividad(bt13, bt08, bt14, bt15, prev, ry)
     lat2d, lon2d = R.grilla()
     dz = R.corregir_paralaje(dz, lat2d, lon2d, R.altura_km(bt13, None if km is None else km * 1000.0))
-    png = a_png(R.colorear(dz))
+    cel = R.celdas(dz, umbral=44.0)                       # núcleos para el seguimiento de celdas (mismo método que el radar)
+    png = a_png(R.colorear(R.suavizar(dz)))
     from PIL import Image
     w, h = Image.open(io.BytesIO(png)).size
     meta = {"banda": "radar", "canal": "C13+C08+C14+C15+ACHA+GLM", "nombre": BANDAS["radar"]["nombre"], "unidad": "dBZ", "w": w, "h": h,
             "bounds": [[c[0], c[2]], [c[1], c[3]]], "leyenda": [[a, b] for a, b in R.PALETA_RADAR],
-            "max_dbz": round(float(dz.max()), 1), "rayos": int(len(ry.nonzero()[0]) > 0)}
+            "max_dbz": round(float(dz.max()), 1), "rayos": int(len(ry.nonzero()[0]) > 0), "celdas": cel}
     return png, meta
 
 

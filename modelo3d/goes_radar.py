@@ -30,8 +30,9 @@ PALETA_RADAR = [(10, "#439cb3"), (12.5, "#3be580"), (15, "#37dd70"), (17.5, "#2c
 MIN_DBZ = 18.0
 
 # Temperatura del tope (K) → reflectividad de base (dBZ)
+# (calibrado más suave el 22/12: con refuerzos encima, la tabla anterior pintaba áreas enteras de 55–60 dBZ)
 _TB = np.array([185, 195, 205, 215, 225, 235, 245], float)
-_DZ = np.array([56, 52, 46, 40, 33, 26, 18], float)
+_DZ = np.array([42, 38, 35, 32, 28, 23, 18], float)
 
 
 def _caja(a, r):
@@ -95,29 +96,46 @@ def rayos_grilla(flashes, shape, radio_px=4):
     return cuenta
 
 
+def _filtro(a, r, f):
+    """Mínimo o máximo móvil (2r+1)×(2r+1) con pasos de 3×3 (solo numpy)."""
+    v = a.copy()
+    for _ in range(r):
+        p = np.pad(v, 1, mode="edge")
+        v = f(np.stack([p[1 + dj:p.shape[0] - 1 + dj, 1 + di:p.shape[1] - 1 + di] for dj in (-1, 0, 1) for di in (-1, 0, 1)]), axis=0)
+    return v
+
+
 def reflectividad(bt13, bt08=None, bt14=None, bt15=None, bt13_prev=None, rayos=None):
     """dBZ aparente (sin paralaje) a partir de los canales del mismo barrido."""
+    # Tormentas maduras muestran en el infrarrojo un anillo frío con el centro más tibio (tope que sobresale y se calienta):
+    # en el radar ese centro es el núcleo. Una "apertura" (mínimo y después máximo de ~16 km) rellena esos centros tibios.
+    bt13 = np.where(np.isfinite(bt13), np.minimum(bt13, _filtro(_filtro(np.nan_to_num(bt13, nan=330.0), 8, np.min), 8, np.max)), bt13)
     dz = np.interp(np.nan_to_num(bt13, nan=330.0), _TB, _DZ, left=_DZ[0], right=0.0)
     dz[np.nan_to_num(bt13, nan=330.0) > 245] = 0.0
     nube = dz > 0
     # textura: más frío que el entorno de ~25 km = núcleo; más cálido = borde o yunque
-    media, _ = _caja(bt13, 12)
+    # el entorno se mide SOLO con píxeles nublados: si no, el borde de una nube grande queda "más frío que el entorno"
+    # (por el cielo despejado de al lado) y se pinta un anillo intenso alrededor de un centro débil
+    media, _ = _caja(np.where(nube, bt13, np.nan), 12)
     d = media - bt13
-    dz = np.where(nube, dz + np.clip(np.nan_to_num(d) * 0.8, -6, 8), dz)
+    dz = np.where(nube, dz + np.clip(np.nan_to_num(d) * 0.6, -6, 6), dz)
     if bt08 is not None:                                   # topes que perforan la tropopausa
         wv = bt08 - bt13
-        dz = np.where(nube & (wv >= -1.0), dz + 4, dz)
+        dz = np.where(nube & (wv >= -1.0), dz + 3, dz)
     if bt14 is not None and bt15 is not None:              # cirro fino: no llueve
         sw = bt14 - bt15
         dz = np.where(nube & (sw > 2.0) & (bt13 > 215), dz - 15, dz)
     if bt13_prev is not None:                              # nube que crece (se enfría en 10 min)
         enf = bt13 - bt13_prev
-        dz = np.where(nube & (enf < -6) & (bt13 < 240), dz + 4, dz)
+        dz = np.where(nube & (enf < -6) & (bt13 < 240), dz + 3, dz)
     if rayos is not None:
-        frio = np.nan_to_num(bt13, nan=330.0) < 240
-        for n, piso in ((1, 35.0), (5, 42.0), (15, 48.0)):
-            dz = np.where(frio & (rayos >= n), np.maximum(dz, piso), dz)
-    dz = np.clip(dz, 0, 62)
+        frio = np.nan_to_num(bt13, nan=330.0) < 225
+        nucleo = np.nan_to_num(d) > -1                      # el piso por rayos no se aplica en la parte más cálida del yunque
+        for n, piso in ((1, 33.0), (5, 38.0), (15, 43.0)):
+            dz = np.where(frio & nucleo & (rayos >= n), np.maximum(dz, piso), dz)
+    # techo suave: por encima de 45 dBZ cada refuerzo vale la mitad (un radar casi nunca ve áreas grandes > 55)
+    dz = np.where(dz > 45, 45 + (dz - 45) * 0.5, dz)
+    dz = np.clip(dz, 0, 60)
     dz[dz < MIN_DBZ] = 0.0
     return dz
 
@@ -139,3 +157,47 @@ def altura_km(bt13, ht_m=None):
         return est
     h = ht_m / 1000.0
     return np.where(np.isfinite(h), h, est)
+
+
+def suavizar(dz, factor=2):
+    """Imagen más suave: promedio 3×3 dos veces (sin agrandar los bordes) y el doble de resolución con interpolación."""
+    from PIL import Image
+    v = dz.astype("float32")
+    for _ in range(2):
+        m, _n = _caja(np.where(v > 0, v, np.nan), 1)
+        v = np.where(v > 0, np.nan_to_num(m), 0.0).astype("float32")
+    h, w = v.shape
+    up = np.asarray(Image.fromarray(v, "F").resize((w * factor, h * factor), Image.BILINEAR))
+    up = np.where(up >= MIN_DBZ, up, 0.0)
+    return up
+
+
+def celdas(dz, umbral=40.0, min_px=4):
+    """Celdas de tormenta (≥ umbral dBZ) como las del radar: centro ponderado, dBZ máximo y área."""
+    H, W = dz.shape
+    marca = dz >= umbral
+    vistos = np.zeros_like(marca)
+    out = []
+    km2 = (PASO * 111.0) ** 2
+    for j0, i0 in zip(*np.nonzero(marca)):
+        if vistos[j0, i0]:
+            continue
+        pila, comp = [(j0, i0)], []
+        vistos[j0, i0] = True
+        while pila:
+            j, i = pila.pop(); comp.append((j, i))
+            for dj in (-1, 0, 1):
+                for di in (-1, 0, 1):
+                    a, b = j + dj, i + di
+                    if 0 <= a < H and 0 <= b < W and marca[a, b] and not vistos[a, b]:
+                        vistos[a, b] = True; pila.append((a, b))
+        if len(comp) < min_px:
+            continue
+        jj = np.array([c[0] for c in comp]); ii = np.array([c[1] for c in comp]); v = dz[jj, ii]
+        w = np.maximum(v - (umbral - 5), 1.0)
+        jc, ic = float((jj * w).sum() / w.sum()), float((ii * w).sum() / w.sum())
+        lat = CAJA[1] - (jc + 0.5) * PASO; lon = CAJA[2] + (ic + 0.5) * PASO
+        out.append({"lat": round(lat, 4), "lon": round(lon, 4), "max_dbz": round(float(v.max()), 1),
+                    "area_km2": round(len(comp) * km2 * math.cos(math.radians(lat)), 1)})
+    out.sort(key=lambda c: (-c["max_dbz"], -c["area_km2"]))
+    return out[:30]
