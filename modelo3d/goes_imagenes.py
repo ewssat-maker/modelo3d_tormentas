@@ -31,6 +31,8 @@ BANDAS = {
     "vis": {"canal": "C02", "paso": 0.025, "unidad": "",   "paleta": None,       "n": 4, "nombre": "Visible (0,64 µm)"},
     # tope: producto derivado de NOAA (cada 10 min, ~10 km de resolución); sin nube = transparente
     # nitidez: la altura de NOAA (10 km) se combina con el infrarrojo C13 del mismo barrido (2 km): ver tope_nitido()
+    # radar satelital: dBZ tipo radar sobre el NOA a partir de varios canales + rayos (ver modelo3d/goes_radar.py)
+    "radar": {"canal": "C13", "paso": 0.02, "unidad": "dBZ", "paleta": None, "n": 6, "nombre": "Radar satelital (GOES-19)"},
     "tope": {"canal": "ACHAF", "producto": "ABI-L2-ACHAF", "variable": "HT", "paso": 0.035, "unidad": "km", "paleta": PALETA_TOPE,
              "n": 6, "nombre": "Altura del tope nuboso"},
 }
@@ -68,8 +70,10 @@ def malla():
     lats = np.arange(LAT_MAX, LAT_MIN, -1.0)       # se redefine por banda según el paso
     return lats
 
-def recorte(ds, paso, variable="CMI"):
-    """Valores de CMI sobre una grilla regular lat/lon (norte arriba) con el paso dado. Devuelve (matriz, lat2d, lon2d)."""
+def recorte(ds, paso, variable="CMI", caja=None):
+    """Valores de CMI sobre una grilla regular lat/lon (norte arriba) con el paso dado. Devuelve (matriz, lat2d, lon2d).
+    caja=(lat_min, lat_max, lon_min, lon_max) para otra región que la general."""
+    LAT_MIN, LAT_MAX, LON_MIN, LON_MAX = caja or (globals()["LAT_MIN"], globals()["LAT_MAX"], globals()["LON_MIN"], globals()["LON_MAX"])
     proj = ds["goes_imager_projection"]
     P = {"H": float(proj.perspective_point_height + proj.semi_major_axis), "r_eq": float(proj.semi_major_axis),
          "r_pol": float(proj.semi_minor_axis), "lam0": float(np.radians(proj.longitude_of_projection_origin))}
@@ -217,6 +221,56 @@ def enviar(banda, ts, png, meta):
     r = requests.post(f"{BACKEND}/api/goes/ingreso", json=cuerpo, headers={"X-Token": _tok()}, timeout=90)
     print("POST", banda, ts.isoformat(), r.status_code, r.text[:120]); r.raise_for_status()
 
+def _rayos_glm(fs, t0, minutos=10):
+    """(lat, lon) de los rayos GLM entre t0 y t0+minutos."""
+    import xarray as xr
+    out = []
+    for h in sorted({t0.replace(minute=0, second=0, microsecond=0), (t0 + dt.timedelta(minutes=minutos)).replace(minute=0, second=0, microsecond=0)}):
+        try: ls = fs.ls(f"noaa-goes19/GLM-L2-LCFA/{h:%Y}/{h.timetuple().tm_yday:03d}/{h:%H}/")
+        except FileNotFoundError: continue
+        for k in ls:
+            t = _tiempo_archivo(k)
+            if t and t0 <= t < t0 + dt.timedelta(minutes=minutos):
+                try:
+                    with xr.open_dataset(fs.open(k), engine="h5netcdf") as g:
+                        out += list(zip(g["flash_lat"].values.tolist(), g["flash_lon"].values.tolist()))
+                except Exception as e:
+                    print("GLM", k, e)
+    return out
+
+
+def generar_radar(fs, ts, k13, kprev=None):
+    """Radar satelital de un barrido: PNG + metadatos (ver modelo3d/goes_radar.py)."""
+    import xarray as xr
+    from modelo3d import goes_radar as R
+    c, paso = R.CAJA, R.PASO
+    def canal(nombre, key=None, producto="ABI-L2-CMIPF", var="CMI"):
+        if key is None:                                   # mismo barrido (misma hora de inicio) en la carpeta de esa hora
+            try: ls = fs.ls(f"noaa-goes19/{producto}/{ts:%Y}/{ts.timetuple().tm_yday:03d}/{ts:%H}/")
+            except FileNotFoundError: ls = []
+            key = next((k for k in ls if (f"{nombre}_G19" in k or f"{nombre}-M6_G19" in k or f"M6{nombre}_G19" in k)
+                        and _tiempo_archivo(k) and int(_tiempo_archivo(k).timestamp()) == int(ts.timestamp())), None)
+        if not key: return None
+        with xr.open_dataset(fs.open(key), engine="h5netcdf") as d:
+            return recorte(d, paso, var, caja=c)[0]
+    bt13 = canal("C13", k13)
+    bt08, bt14, bt15 = canal("C08"), canal("C14"), canal("C15")
+    prev = canal("C13", kprev) if kprev else None
+    ht = canal("ACHAF", producto="ABI-L2-ACHAF", var="HT")
+    km = tope_nitido(ht, bt13, paso) if ht is not None else None
+    ry = R.rayos_grilla(_rayos_glm(fs, ts), bt13.shape)
+    dz = R.reflectividad(bt13, bt08, bt14, bt15, prev, ry)
+    lat2d, lon2d = R.grilla()
+    dz = R.corregir_paralaje(dz, lat2d, lon2d, R.altura_km(bt13, None if km is None else km * 1000.0))
+    png = a_png(R.colorear(dz))
+    from PIL import Image
+    w, h = Image.open(io.BytesIO(png)).size
+    meta = {"banda": "radar", "canal": "C13+C08+C14+C15+ACHA+GLM", "nombre": BANDAS["radar"]["nombre"], "unidad": "dBZ", "w": w, "h": h,
+            "bounds": [[c[0], c[2]], [c[1], c[3]]], "leyenda": [[a, b] for a, b in R.PALETA_RADAR],
+            "max_dbz": round(float(dz.max()), 1), "rayos": int(len(ry.nonzero()[0]) > 0)}
+    return png, meta
+
+
 def correr(bandas=None, n=None, subir=True):
     import s3fs, xarray as xr
     fs = s3fs.S3FileSystem(anon=True); resumen = {}
@@ -230,6 +284,14 @@ def correr(bandas=None, n=None, subir=True):
             if banda == "tope" and nuevos:                     # IR C13 del mismo barrido, para la nitidez
                 ir_por_t = {int(t.timestamp()): k for t, k in listar(fs, "C13")}
             hechos = 0
+            if banda == "radar":
+                todos = {int(t.timestamp()): k for t, k in archivos}
+                for ts, key in nuevos:
+                    res = generar_radar(fs, ts, key, todos.get(int(ts.timestamp()) - 600))
+                    if subir: enviar(banda, ts, *res)
+                    hechos += 1
+                resumen[banda] = {"archivos": len(archivos), "enviados": hechos}
+                continue
             for ts, key in nuevos:
                 k_ir = ir_por_t.get(int(ts.timestamp()))
                 with xr.open_dataset(fs.open(key), engine="h5netcdf") as ds:
