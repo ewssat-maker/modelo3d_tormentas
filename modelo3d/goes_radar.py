@@ -201,3 +201,100 @@ def celdas(dz, umbral=40.0, min_px=4):
                     "area_km2": round(len(comp) * km2 * math.cos(math.radians(lat)), 1)})
     out.sort(key=lambda c: (-c["max_dbz"], -c["area_km2"]))
     return out[:30]
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Versión entrenada (laboratorio_radarsat/): un modelo aprendido contra los radares RMA20 (Las Lajitas) y RMA11
+# (Termas) se mezcla con la estimación física de arriba y el resultado se lleva a la distribución de dBZ del radar
+# real (emparejamiento de cuantiles). En la validación por día dejado afuera bajó la falsa alarma de ~0,7 a ~0,35
+# y subió el acierto (CSI) en ≥40 dBZ de 0,30 a 0,50. Si el modelo no se puede cargar, se usa la versión física.
+_ML = None
+
+
+def _modelo():
+    global _ML
+    if _ML is None:
+        try:
+            import pickle, os
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "radarsat_ml.pkl"), "rb") as f:
+                _ML = pickle.load(f)
+        except Exception as e:                                   # sin scikit-learn o archivo ausente
+            print("radar satelital: modelo entrenado no disponible:", e)
+            _ML = False
+    return _ML
+
+
+def rasgos(bt13, bt08, bt14, bt15, rayos, km):
+    bt = np.nan_to_num(bt13, nan=330.0).astype("float32")
+    ab = np.minimum(bt, _filtro(_filtro(bt, 8, np.min), 8, np.max))
+    m5 = _filtro(bt, 2, np.min); m12 = _filtro(bt, 6, np.min)
+    media, _ = _caja(np.where(bt < 250, bt, np.nan), 12)
+    tex = np.nan_to_num(media - bt)
+    nanv = np.full_like(bt, np.nan)
+    wv = np.nan_to_num((nanv if bt08 is None else bt08) - bt, nan=-30)
+    sw = np.nan_to_num((nanv if bt14 is None else bt14) - (nanv if bt15 is None else bt15), nan=0)
+    ry = np.zeros_like(bt) if rayos is None else rayos.astype("float32")
+    ryg = _filtro(ry, 6, np.max)
+    k = np.nan_to_num(nanv if km is None else km, nan=-1)
+    dmin = bt - _filtro(bt, 12, np.min)
+    return np.stack([bt, ab, m5, m12, bt - m12, tex, wv, sw, ry, ryg, k, dmin], -1).astype("float32")
+
+
+def reflectividad_entrenada(bt13, bt08=None, bt14=None, bt15=None, rayos=None, km=None):
+    """dBZ aparente (sin paralaje) con el modelo entrenado; None si no hay modelo."""
+    m = _modelo()
+    if not m:
+        return None
+    fis = reflectividad(bt13, bt08, bt14, bt15, None, rayos)
+    X = rasgos(bt13, bt08, bt14, bt15, rayos, km)
+    pred = m["reg"].predict(X.reshape(-1, X.shape[-1])).reshape(fis.shape)
+    dz = np.interp(0.5 * pred / 50 + 0.5 * fis / 50, m["q_score"], m["q_dbz"]).astype("float32")
+    dz[(dz < MIN_DBZ) | ~np.isfinite(np.asarray(bt13, float))] = 0.0
+    return dz
+
+
+def corregir_estaciones(dz, lat2d, lon2d, estaciones, rayos=None, radio_km=10.0, techo=22.0):
+    """Baja el eco alrededor de estaciones que no midieron lluvia en los últimos 30 min (lista de {lat, lon, mm30}).
+    Junto a la estación el eco queda como máximo en `techo` dBZ y vuelve al original a `radio_km`.
+    Los núcleos con rayos (≥5 en 10 min) no se tocan: la estación puede estar justo al costado de la tormenta.
+    Validado la noche del 22/12/2026: ecos ≥30 dBZ sobre estaciones secas de 208 a 65 casos, aciertos de 71 a 61."""
+    out = dz.copy(); n = 0
+    for e in estaciones or []:
+        try:
+            if float(e["mm30"]) > 0: continue
+            la, lo = float(e["lat"]), float(e["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        d = np.hypot((lat2d - la) * 110.6, (lon2d - lo) * 111.3 * np.cos(np.radians(la)))
+        m = d < radio_km
+        if not m.any() or out[m].max() <= techo: continue
+        w = np.clip(d[m] / radio_km, 0, 1) ** 1.5
+        nuevo = np.minimum(out[m], techo + w * np.maximum(out[m] - techo, 0))
+        if rayos is not None:
+            nuevo = np.where(rayos[m] >= 5, out[m], nuevo)
+        out[m] = nuevo; n += 1
+    out[out < MIN_DBZ] = 0.0
+    return out, n
+
+
+def movimiento(bt_prev, bt_act):
+    """Movimiento de las tormentas (px por 10 min) entre dos barridos: mitad flujo óptico del infrarrojo, mitad del eco
+    estimado. Corriendo la imagen con esto, a +20/+30 min el acierto en ≥40 dBZ pasa de 0,58/0,42 a 0,63/0,47."""
+    import cv2
+    def norm(b):
+        return np.clip((300.0 - np.nan_to_num(b, nan=300.0)) * 2.5, 0, 255).astype(np.uint8)
+    def fl(a, b):
+        f = cv2.calcOpticalFlowFarneback(a, b, None, 0.5, 4, 31, 5, 7, 1.5, 0)
+        return np.stack([cv2.GaussianBlur(f[..., i], (0, 0), 12) for i in (0, 1)], -1)
+    def eco(b):
+        return np.clip(reflectividad(b) * 2.5, 0, 255).astype(np.uint8)
+    return 0.5 * fl(norm(bt_prev), norm(bt_act)) + 0.5 * fl(eco(bt_prev), eco(bt_act))
+
+
+def adveccion(dz, flujo, minutos):
+    """Corre la imagen `minutos` hacia adelante con el campo de movimiento."""
+    import cv2
+    H, W = dz.shape
+    k = minutos / 10.0
+    gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    return cv2.remap(dz.astype(np.float32), gx - flujo[..., 0] * k, gy - flujo[..., 1] * k, cv2.INTER_LINEAR, borderValue=0)

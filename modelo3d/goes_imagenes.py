@@ -259,16 +259,41 @@ def generar_radar(fs, ts, k13, kprev=None):
     ht = canal("ACHAF", producto="ABI-L2-ACHAF", var="HT")
     km = tope_nitido(ht, bt13, paso) if ht is not None else None
     ry = R.rayos_grilla(_rayos_glm(fs, ts), bt13.shape)
-    dz = R.reflectividad(bt13, bt08, bt14, bt15, prev, ry)
+    version = "entrenado"
+    dz = R.reflectividad_entrenada(bt13, bt08, bt14, bt15, ry, km)       # modelo aprendido contra RMA20/RMA11
+    if dz is None:
+        dz, version = R.reflectividad(bt13, bt08, bt14, bt15, prev, ry), "fisico"
     lat2d, lon2d = R.grilla()
     dz = R.corregir_paralaje(dz, lat2d, lon2d, R.altura_km(bt13, None if km is None else km * 1000.0))
-    cel = R.celdas(dz, umbral=44.0)                       # núcleos para el seguimiento de celdas (mismo método que el radar)
+    # estaciones: lluvia de los últimos 30 min ya guardada en la base (el backend no consulta a WU para esto)
+    n_est = 0
+    try:
+        r = requests.get(f"{BACKEND}/api/goes/radar/estaciones", params={"t": int(ts.timestamp())}, timeout=20)
+        if r.ok:
+            dz, n_est = R.corregir_estaciones(dz, lat2d, lon2d, r.json().get("estaciones"), ry)
+    except Exception as e:
+        print("radar satelital: sin datos de estaciones:", e)
+    # movimiento de las tormentas (para correr la imagen a la hora actual en el visor)
+    mov = None
+    if prev is not None:
+        try:
+            fl = R.movimiento(prev, bt13)
+            m = dz >= 30
+            if m.sum() >= 20:
+                vx, vy = float(fl[..., 0][m].mean()), float(fl[..., 1][m].mean())   # px por 10 min (x al este, y al sur)
+                mov = {"este_kmh": round(float(vx) * R.PASO * 111.32 * np.cos(np.radians(-26)) * 6, 1),
+                       "norte_kmh": round(-vy * R.PASO * 110.57 * 6, 1),
+                       "dlon_h": round(vx * R.PASO * 6, 4), "dlat_h": round(-vy * R.PASO * 6, 4)}
+        except Exception as e:
+            print("radar satelital: sin movimiento:", e)
+    cel = R.celdas(dz, umbral=40.0)                       # núcleos para el seguimiento de celdas (mismo método que el radar)
     png = a_png(R.colorear(R.suavizar(dz)))
     from PIL import Image
     w, h = Image.open(io.BytesIO(png)).size
     meta = {"banda": "radar", "canal": "C13+C08+C14+C15+ACHA+GLM", "nombre": BANDAS["radar"]["nombre"], "unidad": "dBZ", "w": w, "h": h,
             "bounds": [[c[0], c[2]], [c[1], c[3]]], "leyenda": [[a, b] for a, b in R.PALETA_RADAR],
-            "max_dbz": round(float(dz.max()), 1), "rayos": int(len(ry.nonzero()[0]) > 0), "celdas": cel}
+            "max_dbz": round(float(dz.max()), 1), "rayos": int(len(ry.nonzero()[0]) > 0), "celdas": cel,
+            "version": version, "estaciones_secas": n_est, "mov": mov}
     return png, meta
 
 

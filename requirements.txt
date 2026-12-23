@@ -5,3 +5,6 @@ h5netcdf
 s3fs
 h5py
 Pillow
+scikit-learn==1.9.1
+opencv-python-headless
+scipy
