@@ -4,7 +4,9 @@ from laboratorio_radarsat.comparar import *
 REP = [("Chulcas (SPC)", -26.20, -65.55, "2026-12-22T23:58"), ("Raco", -26.65, -65.43, "2026-12-23T00:57"),
        ("San Javier", -26.78, -65.36, "2026-12-23T00:23"), ("Acheral", -27.12, -65.47, "2026-12-23T01:04"),
        ("Tafí del Valle", -26.85, -65.71, "2026-12-23T01:25"), ("Tafí del Valle", -26.85, -65.71, "2026-12-23T02:07"),
-       ("San Pedro de Colalao", -26.236, -65.494, "2026-12-23T02:16")]
+       ("San Pedro de Colalao", -26.236, -65.494, "2026-12-23T02:16"),
+       # 23/12/2026 (corte de luz esa tarde: varias estaciones fuera de servicio)
+       ("Concepción - Barrio Clínica", -27.345, -65.59, "2026-12-23T22:35")]
 ts = tiempos_sat()
 
 
