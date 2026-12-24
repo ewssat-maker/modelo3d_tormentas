@@ -307,3 +307,98 @@ def combinar_nucleo(cuerpo, actual, umbral=50.0, radio=4, margen=4.0):
     el yunque cuando hay un pulso de rayos."""
     nucleo = (actual >= umbral) & (actual >= _filtro(actual, radio, np.max) - margen)
     return np.where(nucleo, np.maximum(actual, cuerpo), cuerpo).astype("float32")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Ajuste en vivo con el radar real. Cada vez que hay una imagen de radar (Las Lajitas, Termas, Patquía) cerca de la
+# hora del satélite, se comparan las DISTRIBUCIONES de dBZ dentro del alcance del radar (no píxel a píxel, para no
+# depender de pequeños corrimientos de lugar u hora) y se arma una tabla "lo que el satélite marca X, el radar lo ve
+# Y". Esa tabla se aplica a toda la imagen del satélite y se guarda en los metadatos para los cuadros siguientes;
+# si deja de haber radar, el ajuste pierde peso en 2 h y se vuelve al modelo base.
+CENTROS_RADAR = {"RMA20": (-24.728, -64.251), "RMA11": (-27.482, -64.906), "RMA15": (-30.031, -66.876)}
+_NIVELES = np.concatenate([np.linspace(0.50, 0.95, 19), np.linspace(0.955, 0.995, 9), [0.998]])
+
+
+def radar_a_grilla(f, alcance_km=240.0):
+    """Imagen de radar guardada (dBZ×2 en uint8, 255 = sin eco) → grilla del satélite. NaN fuera del alcance."""
+    import zlib, base64, math
+    lat, lon = grilla()
+    a = np.frombuffer(zlib.decompress(base64.b64decode(f["datos"])), np.uint8).reshape(f["ny"] * 256, f["nx"] * 256)
+    dz = a.astype("float32") / 2.0; dz[a == 255] = 0.0
+    n = 2 ** f["z"] * 256
+    px = (lon + 180) / 360 * n - f["x0"] * 256
+    s = np.sin(np.radians(lat))
+    py = (0.5 - np.log((1 + s) / (1 - s)) / (4 * math.pi)) * n - f["y0"] * 256
+    H, W = dz.shape
+    ok = (px >= 0) & (px < W - 1) & (py >= 0) & (py < H - 1)
+    out = np.full(lat.shape, np.nan, "float32")
+    ix, iy = px[ok].astype(int), py[ok].astype(int)
+    out[ok] = np.fmax(np.fmax(dz[iy, ix], dz[iy, ix + 1]), np.fmax(dz[iy + 1, ix], dz[iy + 1, ix + 1]))
+    c = CENTROS_RADAR.get(f["radar"])
+    if c:
+        d = np.hypot((lat - c[0]) * 110.6, (lon - c[1]) * 111.3 * np.cos(np.radians(c[0])))
+        out[(d > alcance_km) | (d < 10)] = np.nan
+    return out
+
+
+_GRILLA_AJ = np.arange(18.0, 66.0, 1.0)
+
+
+def ajuste_en_vivo(dz_sat, radares, bt13, anterior=None, edad_ant_min=0.0, minimo=300):
+    """Tabla de ajuste satélite→radar (valor del radar para cada dBZ del satélite, de 18 a 65). Se acumula con la
+    tabla anterior (memoria de ~1 h) para que no salte de un cuadro a otro. None si no hay muestra suficiente."""
+    xs, ys = [], []
+    bt = np.nan_to_num(np.asarray(bt13, "float32"), nan=330.0)
+    for f in radares or []:
+        try:
+            g = radar_a_grilla(f)
+        except Exception as e:
+            print("ajuste en vivo:", f.get("radar"), e); continue
+        g = np.where(bt > 265, 0.0, g)                         # ecos de tierra bajo cielo despejado
+        m = np.isfinite(g) & ((dz_sat >= MIN_DBZ) | (g >= MIN_DBZ))
+        xs.append(dz_sat[m]); ys.append(g[m])
+    nuevo = None
+    if xs:
+        x, y = np.concatenate(xs), np.concatenate(ys)
+        n = int((x >= MIN_DBZ).sum())
+        if n >= minimo and (y >= MIN_DBZ).sum() >= minimo // 4:
+            qx, qy = np.quantile(x, _NIVELES), np.maximum.accumulate(np.quantile(y, _NIVELES))
+            keep = np.concatenate([[True], np.diff(qx) > 0.05])
+            qx, qy = qx[keep], qy[keep]
+            if len(qx) >= 3:
+                gy = np.interp(_GRILLA_AJ, qx, qy)
+                gy = np.where(_GRILLA_AJ > qx[-1], _GRILLA_AJ + (qy[-1] - qx[-1]), np.where(_GRILLA_AJ < qx[0], _GRILLA_AJ + (qy[0] - qx[0]), gy))
+                nuevo = {"y": gy, "n": n, "radares": sorted({f["radar"] for f in radares})}
+    if anterior and anterior.get("y") and len(anterior["y"]) == len(_GRILLA_AJ):
+        na = anterior.get("n", 0) * max(0.0, 1.0 - edad_ant_min / 60.0)        # la muestra vieja pesa menos con el tiempo
+        if nuevo is None:
+            return None
+        ya = np.array(anterior["y"], float)
+        nuevo["y"] = (na * ya + nuevo["n"] * nuevo["y"]) / (na + nuevo["n"])
+        nuevo["n"] = int(min(na + nuevo["n"], 20000))
+        nuevo["radares"] = sorted(set(nuevo["radares"]) | set(anterior.get("radares", [])))
+    if nuevo is None:
+        return None
+    nuevo["y"] = [round(float(v), 1) for v in np.maximum.accumulate(nuevo["y"])]
+    return nuevo
+
+
+def aplicar_ajuste(dz, tabla, edad_min=0.0, maximo=10.0):
+    """Aplica la tabla con un peso que depende de la muestra y baja a cero en 2 h sin radar. Cambio máximo ±`maximo`
+    dBZ."""
+    if not tabla or len(tabla.get("y", [])) != len(_GRILLA_AJ):
+        return dz, 0.0
+    w = min(1.0, tabla.get("n", 0) / 3000.0) * max(0.0, 1.0 - edad_min / 120.0)
+    if w <= 0:
+        return dz, 0.0
+    y = np.array(tabla["y"], float)
+    nuevo = np.interp(dz, _GRILLA_AJ, y)
+    nuevo = np.where(dz > _GRILLA_AJ[-1], dz + (y[-1] - _GRILLA_AJ[-1]), nuevo)
+    corr = np.clip(nuevo - dz, -maximo, maximo)
+    # las bajadas se aplican enteras hasta 36 dBZ y se apagan hacia 44: lo que más exagera el satélite es el yunque
+    # y la lluvia moderada; los núcleos fuertes (posible granizo) se pueden subir pero no se bajan
+    baja = np.clip((44.0 - dz) / 8.0, 0.0, 1.0)
+    corr = np.where(corr < 0, corr * baja, corr) * w
+    out = np.where(dz >= MIN_DBZ, dz + corr, dz).astype("float32")
+    out[out < MIN_DBZ] = 0.0
+    return out, round(float(w), 2)

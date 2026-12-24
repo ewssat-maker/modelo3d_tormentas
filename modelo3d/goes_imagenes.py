@@ -305,6 +305,28 @@ def generar_radar(fs, ts, k13, kprev=None):
         dz[dz < R.MIN_DBZ] = 0.0
     except Exception as e:
         print("radar satelital: sin núcleo:", e)
+    # ajuste en vivo con el radar real (Las Lajitas / Termas / Patquía) si hay imagen cerca de esta hora; si no, se
+    # sigue usando la última tabla guardada, que pierde peso en 2 h
+    ajuste, peso_aj = None, 0.0
+    try:
+        anterior = (requests.get(f"{BACKEND}/api/goes/radar/lista", timeout=20).json().get("meta") or {}).get("ajuste")
+    except Exception:
+        anterior = None
+    edad_ant = (ts.timestamp() - anterior.get("t", 0)) / 60.0 if anterior else 0.0
+    try:
+        r = requests.get(f"{BACKEND}/api/goes/radar/referencia", params={"t": int(ts.timestamp())}, timeout=30)
+        radares = r.json().get("radares", []) if r.ok else []
+        ajuste = R.ajuste_en_vivo(dz, radares, bt13, anterior if edad_ant < 120 else None, edad_ant)
+        if ajuste:
+            ajuste["t"] = int(ts.timestamp())
+    except Exception as e:
+        print("radar satelital: sin ajuste en vivo:", e)
+    if ajuste is None and anterior and 0 <= edad_ant < 120:
+        ajuste = anterior
+    if ajuste:
+        dz, peso_aj = R.aplicar_ajuste(dz, ajuste, (ts.timestamp() - ajuste.get("t", ts.timestamp())) / 60.0)
+        if peso_aj > 0:
+            version += "+radar"
     # estaciones: lluvia de los últimos 30 min ya guardada en la base (el backend no consulta a WU para esto)
     n_est = 0
     try:
@@ -329,7 +351,7 @@ def generar_radar(fs, ts, k13, kprev=None):
     meta = {"banda": "radar", "canal": "C13+C08+C14+C15+ACHA+GLM", "nombre": BANDAS["radar"]["nombre"], "unidad": "dBZ", "w": w, "h": h,
             "bounds": [[c[0], c[2]], [c[1], c[3]]], "leyenda": [[a, b] for a, b in R.PALETA_RADAR],
             "max_dbz": round(float(dz.max()), 1), "rayos": int(len(ry.nonzero()[0]) > 0), "celdas": cel,
-            "version": version, "estaciones_secas": n_est, "mov": mov}
+            "version": version, "estaciones_secas": n_est, "mov": mov, "ajuste": ajuste, "ajuste_peso": peso_aj}
     return png, meta
 
 
