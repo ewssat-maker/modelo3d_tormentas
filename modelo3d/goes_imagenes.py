@@ -244,27 +244,54 @@ def generar_radar(fs, ts, k13, kprev=None):
     import xarray as xr
     from modelo3d import goes_radar as R
     c, paso = R.CAJA, R.PASO
-    def canal(nombre, key=None, producto="ABI-L2-CMIPF", var="CMI"):
+    def canal(nombre, tsx, key=None, producto="ABI-L2-CMIPF", var="CMI"):
         if key is None:                                   # mismo barrido (misma hora de inicio) en la carpeta de esa hora
-            try: ls = fs.ls(f"noaa-goes19/{producto}/{ts:%Y}/{ts.timetuple().tm_yday:03d}/{ts:%H}/")
+            try: ls = fs.ls(f"noaa-goes19/{producto}/{tsx:%Y}/{tsx.timetuple().tm_yday:03d}/{tsx:%H}/")
             except FileNotFoundError: ls = []
             key = next((k for k in ls if (f"{nombre}_G19" in k or f"{nombre}-M6_G19" in k or f"M6{nombre}_G19" in k)
-                        and _tiempo_archivo(k) and int(_tiempo_archivo(k).timestamp()) == int(ts.timestamp())), None)
+                        and _tiempo_archivo(k) and int(_tiempo_archivo(k).timestamp()) == int(tsx.timestamp())), None)
         if not key: return None
         with xr.open_dataset(fs.open(key), engine="h5netcdf") as d:
             return recorte(d, paso, var, caja=c)[0]
-    bt13 = canal("C13", k13)
-    bt08, bt14, bt15 = canal("C08"), canal("C14"), canal("C15")
-    prev = canal("C13", kprev) if kprev else None
-    ht = canal("ACHAF", producto="ABI-L2-ACHAF", var="HT")
-    km = tope_nitido(ht, bt13, paso) if ht is not None else None
-    ry = R.rayos_grilla(_rayos_glm(fs, ts), bt13.shape)
-    version = "entrenado"
-    dz = R.reflectividad_entrenada(bt13, bt08, bt14, bt15, ry, km)       # modelo aprendido contra RMA20/RMA11
-    if dz is None:
-        dz, version = R.reflectividad(bt13, bt08, bt14, bt15, prev, ry), "fisico"
     lat2d, lon2d = R.grilla()
-    dz = R.corregir_paralaje(dz, lat2d, lon2d, R.altura_km(bt13, None if km is None else km * 1000.0))
+
+    def estimar(tsx, k13x, bt13=None):
+        """dBZ (ya corregido por paralaje) de un barrido. Los rayos se promedian en 20 min: los pulsos de rayos del
+        GLM cambian mucho de un cuadro a otro y hacían saltar la intensidad sin que la tormenta cambiara."""
+        if bt13 is None:
+            bt13 = canal("C13", tsx, k13x)
+        if bt13 is None:
+            return None
+        bt08, bt14, bt15 = canal("C08", tsx), canal("C14", tsx), canal("C15", tsx)
+        ht = canal("ACHAF", tsx, producto="ABI-L2-ACHAF", var="HT")
+        km = tope_nitido(ht, bt13, paso) if ht is not None else None
+        ry = R.rayos_grilla(_rayos_glm(fs, tsx - dt.timedelta(minutes=10), minutos=20), bt13.shape) * 0.5
+        d = R.reflectividad_entrenada(bt13, bt08, bt14, bt15, ry, km)     # modelo aprendido contra RMA20/RMA11
+        ver = "entrenado"
+        if d is None:
+            d, ver = R.reflectividad(bt13, bt08, bt14, bt15, None, ry), "fisico"
+        d = R.corregir_paralaje(d, lat2d, lon2d, R.altura_km(bt13, None if km is None else km * 1000.0))
+        return d, ver, ry, bt13
+
+    bt13 = canal("C13", ts, k13)
+    dz, version, ry, _ = estimar(ts, k13, bt13)
+    prev = canal("C13", ts - dt.timedelta(minutes=10), kprev) if kprev else None
+    fl = None
+    if prev is not None:
+        try:
+            fl = R.movimiento(prev, bt13)
+        except Exception as e:
+            print("radar satelital: sin movimiento:", e)
+    # continuidad: 30 % del cuadro anterior, corrido por el movimiento de las tormentas (evita saltos bruscos de color)
+    if prev is not None and fl is not None:
+        try:
+            ant = estimar(ts - dt.timedelta(minutes=10), kprev, prev)
+            if ant is not None:
+                dz = np.maximum(0.7 * dz + 0.3 * R.adveccion(ant[0], fl, 10), 0).astype("float32")
+                dz[dz < R.MIN_DBZ] = 0.0
+                version += "+continuidad"
+        except Exception as e:
+            print("radar satelital: sin cuadro anterior:", e)
     # estaciones: lluvia de los últimos 30 min ya guardada en la base (el backend no consulta a WU para esto)
     n_est = 0
     try:
@@ -275,17 +302,13 @@ def generar_radar(fs, ts, k13, kprev=None):
         print("radar satelital: sin datos de estaciones:", e)
     # movimiento de las tormentas (para correr la imagen a la hora actual en el visor)
     mov = None
-    if prev is not None:
-        try:
-            fl = R.movimiento(prev, bt13)
-            m = dz >= 30
-            if m.sum() >= 20:
-                vx, vy = float(fl[..., 0][m].mean()), float(fl[..., 1][m].mean())   # px por 10 min (x al este, y al sur)
-                mov = {"este_kmh": round(float(vx) * R.PASO * 111.32 * np.cos(np.radians(-26)) * 6, 1),
-                       "norte_kmh": round(-vy * R.PASO * 110.57 * 6, 1),
-                       "dlon_h": round(vx * R.PASO * 6, 4), "dlat_h": round(-vy * R.PASO * 6, 4)}
-        except Exception as e:
-            print("radar satelital: sin movimiento:", e)
+    if fl is not None:
+        m = dz >= 30
+        if m.sum() >= 20:
+            vx, vy = float(fl[..., 0][m].mean()), float(fl[..., 1][m].mean())   # px por 10 min (x al este, y al sur)
+            mov = {"este_kmh": round(float(vx * R.PASO * 111.32 * np.cos(np.radians(-26)) * 6), 1),
+                   "norte_kmh": round(-vy * R.PASO * 110.57 * 6, 1),
+                   "dlon_h": round(vx * R.PASO * 6, 4), "dlat_h": round(-vy * R.PASO * 6, 4)}
     cel = R.celdas(dz, umbral=40.0)                       # núcleos para el seguimiento de celdas (mismo método que el radar)
     png = a_png(R.colorear(R.suavizar(dz)))
     from PIL import Image
