@@ -263,7 +263,18 @@ def generar_radar(fs, ts, k13, kprev=None):
         if bt13 is None:
             return None
         bt08, bt14, bt15 = canal("C08", tsx), canal("C14", tsx), canal("C15", tsx)
+        for _ in range(3):                    # recién publicado: los demás canales pueden tardar unos segundos más
+            if bt08 is not None and bt14 is not None and bt15 is not None:
+                break
+            import time; time.sleep(20)
+            bt08 = bt08 if bt08 is not None else canal("C08", tsx)
+            bt14 = bt14 if bt14 is not None else canal("C14", tsx)
+            bt15 = bt15 if bt15 is not None else canal("C15", tsx)
+        # la altura del tope (ACHA) se publica ~2,5 min después: si todavía no está, se usa la del barrido anterior
+        # (cambia poco en 10 min y tope_nitido le suma el detalle del infrarrojo actual). El modelo la necesita.
         ht = canal("ACHAF", tsx, producto="ABI-L2-ACHAF", var="HT")
+        if ht is None:
+            ht = canal("ACHAF", tsx - dt.timedelta(minutes=10), producto="ABI-L2-ACHAF", var="HT")
         km = tope_nitido(ht, bt13, paso) if ht is not None else None
         ant = _rayos_glm(fs, tsx - dt.timedelta(minutes=10), minutos=10)
         act = _rayos_glm(fs, tsx, minutos=10)
@@ -358,7 +369,8 @@ def generar_radar(fs, ts, k13, kprev=None):
 def correr(bandas=None, n=None, subir=True):
     import s3fs, xarray as xr
     fs = s3fs.S3FileSystem(anon=True); resumen = {}
-    for banda in (bandas or list(BANDAS)):
+    # el radar satelital va primero: es el más urgente y así se publica ~1 min antes
+    for banda in sorted(bandas or list(BANDAS), key=lambda b: b != "radar"):
         cfg = BANDAS[banda]; cuantos = int(n or os.environ.get("GOES_CUADROS", cfg["n"]))
         try:
             archivos = listar(fs, cfg["canal"], producto=cfg.get("producto", "ABI-L2-CMIPF"))[-cuantos:]
