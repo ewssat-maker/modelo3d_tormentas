@@ -265,16 +265,24 @@ def generar_radar(fs, ts, k13, kprev=None):
         bt08, bt14, bt15 = canal("C08", tsx), canal("C14", tsx), canal("C15", tsx)
         ht = canal("ACHAF", tsx, producto="ABI-L2-ACHAF", var="HT")
         km = tope_nitido(ht, bt13, paso) if ht is not None else None
-        ry = R.rayos_grilla(_rayos_glm(fs, tsx - dt.timedelta(minutes=10), minutos=20), bt13.shape) * 0.5
+        ant = _rayos_glm(fs, tsx - dt.timedelta(minutes=10), minutos=10)
+        act = _rayos_glm(fs, tsx, minutos=10)
+        ry10 = R.rayos_grilla(act, bt13.shape)
+        ry = (R.rayos_grilla(ant, bt13.shape) + ry10) * 0.5
+        h = R.altura_km(bt13, None if km is None else km * 1000.0)
         d = R.reflectividad_entrenada(bt13, bt08, bt14, bt15, ry, km)     # modelo aprendido contra RMA20/RMA11
         ver = "entrenado"
         if d is None:
             d, ver = R.reflectividad(bt13, bt08, bt14, bt15, None, ry), "fisico"
-        d = R.corregir_paralaje(d, lat2d, lon2d, R.altura_km(bt13, None if km is None else km * 1000.0))
-        return d, ver, ry, bt13
+            d10 = d
+        else:
+            d10 = R.reflectividad_entrenada(bt13, bt08, bt14, bt15, ry10, km)   # con los rayos de este cuadro solo
+            d10 = R.corregir_paralaje(d10, lat2d, lon2d, h)
+        d = R.corregir_paralaje(d, lat2d, lon2d, h)
+        return d, ver, ry10, bt13, d10
 
     bt13 = canal("C13", ts, k13)
-    dz, version, ry, _ = estimar(ts, k13, bt13)
+    dz, version, ry, _, dz10 = estimar(ts, k13, bt13)
     prev = canal("C13", ts - dt.timedelta(minutes=10), kprev) if kprev else None
     fl = None
     if prev is not None:
@@ -288,10 +296,15 @@ def generar_radar(fs, ts, k13, kprev=None):
             ant = estimar(ts - dt.timedelta(minutes=10), kprev, prev)
             if ant is not None:
                 dz = np.maximum(0.7 * dz + 0.3 * R.adveccion(ant[0], fl, 10), 0).astype("float32")
-                dz[dz < R.MIN_DBZ] = 0.0
                 version += "+continuidad"
         except Exception as e:
             print("radar satelital: sin cuadro anterior:", e)
+    # el núcleo intenso del cuadro actual (posible granizo) no se suaviza: queda acotado a la celda
+    try:
+        dz = R.combinar_nucleo(dz, dz10)
+        dz[dz < R.MIN_DBZ] = 0.0
+    except Exception as e:
+        print("radar satelital: sin núcleo:", e)
     # estaciones: lluvia de los últimos 30 min ya guardada en la base (el backend no consulta a WU para esto)
     n_est = 0
     try:

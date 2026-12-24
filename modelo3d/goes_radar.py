@@ -298,3 +298,12 @@ def adveccion(dz, flujo, minutos):
     k = minutos / 10.0
     gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
     return cv2.remap(dz.astype(np.float32), gx - flujo[..., 0] * k, gy - flujo[..., 1] * k, cv2.INTER_LINEAR, borderValue=0)
+
+
+def combinar_nucleo(cuerpo, actual, umbral=50.0, radio=4, margen=4.0):
+    """Mantiene intacto el núcleo intenso del cuadro actual (posible granizo) y suaviza solo el resto.
+    `cuerpo`: estimación suavizada en el tiempo; `actual`: estimación del cuadro solo. Es núcleo el píxel ≥ `umbral`
+    que está a menos de `margen` dBZ del máximo local (~8 km): así el violeta queda acotado a la celda y no a todo
+    el yunque cuando hay un pulso de rayos."""
+    nucleo = (actual >= umbral) & (actual >= _filtro(actual, radio, np.max) - margen)
+    return np.where(nucleo, np.maximum(actual, cuerpo), cuerpo).astype("float32")
