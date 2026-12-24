@@ -224,7 +224,8 @@ def _modelo():
     return _ML
 
 
-def rasgos(bt13, bt08, bt14, bt15, rayos, km):
+def rasgos(bt13, bt08, bt14, bt15, rayos, km, bt13_prev=None, rayos_prev=None):
+    """16 datos por píxel; los modelos anteriores usan solo los 12 primeros."""
     bt = np.nan_to_num(bt13, nan=330.0).astype("float32")
     ab = np.minimum(bt, _filtro(_filtro(bt, 8, np.min), 8, np.max))
     m5 = _filtro(bt, 2, np.min); m12 = _filtro(bt, 6, np.min)
@@ -237,18 +238,26 @@ def rasgos(bt13, bt08, bt14, bt15, rayos, km):
     ryg = _filtro(ry, 6, np.max)
     k = np.nan_to_num(nanv if km is None else km, nan=-1)
     dmin = bt - _filtro(bt, 12, np.min)
-    return np.stack([bt, ab, m5, m12, bt - m12, tex, wv, sw, ry, ryg, k, dmin], -1).astype("float32")
+    # nube que crece: enfriamiento en 10 min del píxel y del mínimo cercano (este no se confunde con el movimiento)
+    if bt13_prev is None or not np.isfinite(bt13_prev).any():
+        enf = enf5 = enf12 = nanv
+    else:
+        pv = np.nan_to_num(bt13_prev, nan=330.0).astype("float32")
+        enf, enf5, enf12 = bt - pv, m5 - _filtro(pv, 2, np.min), m12 - _filtro(pv, 6, np.min)
+    rp = nanv if rayos_prev is None else _filtro(np.asarray(rayos_prev, "float32"), 6, np.max)
+    return np.stack([bt, ab, m5, m12, bt - m12, tex, wv, sw, ry, ryg, k, dmin, enf, enf5, enf12, rp], -1).astype("float32")
 
 
-def reflectividad_entrenada(bt13, bt08=None, bt14=None, bt15=None, rayos=None, km=None):
+def reflectividad_entrenada(bt13, bt08=None, bt14=None, bt15=None, rayos=None, km=None, bt13_prev=None, rayos_prev=None):
     """dBZ aparente (sin paralaje) con el modelo entrenado; None si no hay modelo."""
     m = _modelo()
     if not m:
         return None
     fis = reflectividad(bt13, bt08, bt14, bt15, None, rayos)
-    X = rasgos(bt13, bt08, bt14, bt15, rayos, km)
+    X = rasgos(bt13, bt08, bt14, bt15, rayos, km, bt13_prev, rayos_prev)[..., :m.get("n_rasgos", 12)]
+    a = m.get("mezcla", 0.5)
     pred = m["reg"].predict(X.reshape(-1, X.shape[-1])).reshape(fis.shape)
-    dz = np.interp(0.5 * pred / 50 + 0.5 * fis / 50, m["q_score"], m["q_dbz"]).astype("float32")
+    dz = np.interp(a * pred / 50 + (1 - a) * fis / 50, m["q_score"], m["q_dbz"]).astype("float32")
     dz[(dz < MIN_DBZ) | ~np.isfinite(np.asarray(bt13, float))] = 0.0
     return dz
 
@@ -341,6 +350,82 @@ def radar_a_grilla(f, alcance_km=240.0):
     return out
 
 
+def referencia_colmax(backend, t, obtener):
+    """Máxima de columna (barrido de 236 km) más reciente de cada radar, a no más de 15 min antes de `t`, por las rutas
+    públicas del servidor (historial + teselas). El barrido de 0,5° no sirve de referencia: los cerros lo tapan y llega
+    casi vacío. Devuelve [{radar, t, grilla}] sin los puntos donde ese radar ve cerros (máscara guardada en el modelo)."""
+    import io, datetime as dt
+    from PIL import Image
+    out, z = [], 7; n = 2 ** z
+    masc = (_modelo() or {}).get("cerros", {})
+    for code in ("RMA11", "RMA20", "RMA15"):
+        try:
+            r = obtener(f"{backend}/api/radar/{code}/historial", params={"campo": "COLMAX"}, timeout=30); r.raise_for_status()
+            obs = []
+            for o in r.json().get("observaciones", []):
+                to = dt.datetime.fromisoformat(str(o["observation_time"]).replace("Z", "+00:00")).timestamp()
+                if t - 900 <= to <= t + 480 and float(o.get("radar_coverage_m") or 0) <= 240000 and str(o.get("vol_nr", "01")) != "04":
+                    obs.append((to, o))
+            if not obs: continue
+            to, o = max(obs, key=lambda x: x[0]); b = o["bbox"]
+            fx = lambda lo: (lo + 180) / 360 * n
+            fy = lambda la: (1 - math.asinh(math.tan(math.radians(la))) / math.pi) / 2 * n
+            x0, x1, y0, y1 = int(fx(b["min_lon"])), int(fx(b["max_lon"])), int(fy(b["max_lat"])), int(fy(b["min_lat"]))
+            mos = np.zeros(((y1 - y0 + 1) * 256, (x1 - x0 + 1) * 256, 4), np.uint8)
+            for ty in range(y0, y1 + 1):
+                for tx in range(x0, x1 + 1):
+                    q = obtener(f"{backend}/api/radar/tile/{o['id']}/{z}/{tx}/{ty}.png", timeout=30); q.raise_for_status()
+                    im = np.asarray(Image.open(io.BytesIO(q.content)).convert("RGBA"))
+                    if im.shape[:2] == (256, 256):
+                        mos[(ty - y0) * 256:(ty - y0 + 1) * 256, (tx - x0) * 256:(tx - x0 + 1) * 256] = im
+            lat_de = lambda y: math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n))))
+            g = png_a_grilla(mos, {"min_lon": x0 / n * 360 - 180, "max_lon": (x1 + 1) / n * 360 - 180,
+                                   "max_lat": lat_de(y0), "min_lat": lat_de(y1 + 1)}, code)
+            if code in masc:
+                g[np.unpackbits(masc[code])[:g.size].reshape(g.shape).astype(bool)] = np.nan
+            out.append({"radar": code, "t": int(to), "grilla": g})
+        except Exception as e:
+            print("ajuste en vivo: sin COLMAX de", code, type(e).__name__, e)
+    return out
+
+
+def png_a_grilla(png, bbox, radar, alcance_km=236.0):
+    """PNG de radar tal como está en radar_frames_raw (colores de la escala de dBZ, filas equiespaciadas en Mercator)
+    → grilla del satélite: máximo de los píxeles de cada celda. 0 = sin eco, NaN = fuera del alcance."""
+    import io
+    from PIL import Image
+    a = png if isinstance(png, np.ndarray) else np.asarray(Image.open(io.BytesIO(png)).convert("RGBA"))
+    a = a.astype("int32")
+    pal = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for _, h in PALETA_RADAR], "int32")
+    val = np.array([v for v, _ in PALETA_RADAR], "float32")
+    act = a[..., 3] >= 40
+    dz = np.zeros(act.shape, "float32")
+    if act.any():
+        u, inv = np.unique(a[act][:, :3], axis=0, return_inverse=True)
+        # la paleta es continua en los cuadros guardados: se proyecta cada color sobre el tramo más cercano de la escala
+        p, q = pal[:-1].astype("float64"), pal[1:].astype("float64"); d = q - p
+        w = np.clip(((u[:, None, :] - p) * d).sum(-1) / (d * d).sum(-1), 0, 1)
+        dist = ((u[:, None, :] - (p + w[..., None] * d)) ** 2).sum(-1); j = dist.argmin(1); k = np.arange(len(u))
+        v = val[j] + w[k, j] * (val[j + 1] - val[j])
+        dz[act] = np.where(dist[k, j] <= 48 ** 2, v, 0)[inv.ravel()]
+    H, W = dz.shape
+    my = lambda la: np.arcsinh(np.tan(np.radians(la)))
+    lat, lon = grilla()
+    out = np.zeros(lat.shape, "float32")
+    # cada píxel del radar (1 km) va a su celda de 0,02°
+    lons = bbox["min_lon"] + (np.arange(W) + 0.5) / W * (bbox["max_lon"] - bbox["min_lon"])
+    y0, y1 = my(bbox["max_lat"]), my(bbox["min_lat"])
+    lats = np.degrees(np.arctan(np.sinh(y0 + (np.arange(H) + 0.5) / H * (y1 - y0))))
+    jj, ii = np.nonzero(dz > 0)
+    gj, gi = np.floor((CAJA[1] - lats[jj]) / PASO).astype(int), np.floor((lons[ii] - CAJA[2]) / PASO).astype(int)
+    ok = (gj >= 0) & (gj < out.shape[0]) & (gi >= 0) & (gi < out.shape[1])
+    np.maximum.at(out, (gj[ok], gi[ok]), dz[jj[ok], ii[ok]])
+    c = CENTROS_RADAR[radar]
+    d = np.hypot((lat - c[0]) * 110.6, (lon - c[1]) * 111.3 * np.cos(np.radians(c[0])))
+    out[(d > alcance_km) | (d < 10)] = np.nan
+    return out
+
+
 _GRILLA_AJ = np.arange(18.0, 66.0, 1.0)
 
 
@@ -351,10 +436,11 @@ def ajuste_en_vivo(dz_sat, radares, bt13, anterior=None, edad_ant_min=0.0, minim
     bt = np.nan_to_num(np.asarray(bt13, "float32"), nan=330.0)
     for f in radares or []:
         try:
-            g = radar_a_grilla(f)
+            g = f["grilla"] if "grilla" in f else radar_a_grilla(f)
         except Exception as e:
             print("ajuste en vivo:", f.get("radar"), e); continue
-        g = np.where(bt > 265, 0.0, g)                         # ecos de tierra bajo cielo despejado
+        g = np.where((_filtro(bt, 6, np.min) > 258) & (g >= 10), np.nan, g)   # eco sin nube fría cerca: cerros
+        g = np.where((bt > 275) & np.isfinite(g), 0.0, g)
         m = np.isfinite(g) & ((dz_sat >= MIN_DBZ) | (g >= MIN_DBZ))
         xs.append(dz_sat[m]); ys.append(g[m])
     nuevo = None

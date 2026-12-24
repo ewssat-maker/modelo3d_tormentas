@@ -256,8 +256,8 @@ def generar_radar(fs, ts, k13, kprev=None):
     lat2d, lon2d = R.grilla()
 
     def estimar(tsx, k13x, bt13=None):
-        """dBZ (ya corregido por paralaje) de un barrido. Los rayos se promedian en 20 min: los pulsos de rayos del
-        GLM cambian mucho de un cuadro a otro y hacían saltar la intensidad sin que la tormenta cambiara."""
+        """dBZ (ya corregido por paralaje) de un barrido. El modelo recibe aparte los rayos y el infrarrojo de los 10 min
+        anteriores: así reconoce la nube que está creciendo y no la muestra con atraso."""
         if bt13 is None:
             bt13 = canal("C13", tsx, k13x)
         if bt13 is None:
@@ -279,21 +279,19 @@ def generar_radar(fs, ts, k13, kprev=None):
         ant = _rayos_glm(fs, tsx - dt.timedelta(minutes=10), minutos=10)
         act = _rayos_glm(fs, tsx, minutos=10)
         ry10 = R.rayos_grilla(act, bt13.shape)
-        ry = (R.rayos_grilla(ant, bt13.shape) + ry10) * 0.5
+        ry_ant = R.rayos_grilla(ant, bt13.shape)
+        ry = (ry_ant + ry10) * 0.5
+        bt_ant = canal("C13", tsx - dt.timedelta(minutes=10))
         h = R.altura_km(bt13, None if km is None else km * 1000.0)
-        d = R.reflectividad_entrenada(bt13, bt08, bt14, bt15, ry, km)     # modelo aprendido contra RMA20/RMA11
-        ver = "entrenado"
+        d, ver = R.reflectividad_entrenada(bt13, bt08, bt14, bt15, ry10, km, bt_ant, ry_ant), "entrenado2"
         if d is None:
-            d, ver = R.reflectividad(bt13, bt08, bt14, bt15, None, ry), "fisico"
-            d10 = d
-        else:
-            d10 = R.reflectividad_entrenada(bt13, bt08, bt14, bt15, ry10, km)   # con los rayos de este cuadro solo
-            d10 = R.corregir_paralaje(d10, lat2d, lon2d, h)
+            d, ver = R.reflectividad(bt13, bt08, bt14, bt15, bt_ant, ry), "fisico"
         d = R.corregir_paralaje(d, lat2d, lon2d, h)
-        return d, ver, ry10, bt13, d10
+        return d, ver, ry10
 
     bt13 = canal("C13", ts, k13)
-    dz, version, ry, _, dz10 = estimar(ts, k13, bt13)
+    dz, version, ry = estimar(ts, k13, bt13)
+    dz_ant = None                                         # estimación del cuadro anterior, sin correr (para comparar con el radar)
     prev = canal("C13", ts - dt.timedelta(minutes=10), kprev) if kprev else None
     fl = None
     if prev is not None:
@@ -301,21 +299,18 @@ def generar_radar(fs, ts, k13, kprev=None):
             fl = R.movimiento(prev, bt13)
         except Exception as e:
             print("radar satelital: sin movimiento:", e)
-    # continuidad: 30 % del cuadro anterior, corrido por el movimiento de las tormentas (evita saltos bruscos de color)
+    # continuidad: 30 % del cuadro anterior, corrido por el movimiento de las tormentas (evita saltos bruscos de color).
+    # Solo suaviza cuando el eco baja: si crece se muestra entero, para no debilitar ni atrasar las tormentas nuevas
     if prev is not None and fl is not None:
         try:
             ant = estimar(ts - dt.timedelta(minutes=10), kprev, prev)
             if ant is not None:
-                dz = np.maximum(0.7 * dz + 0.3 * R.adveccion(ant[0], fl, 10), 0).astype("float32")
+                dz_ant = ant[0]
+                dz = np.maximum(0.7 * dz + 0.3 * R.adveccion(dz_ant, fl, 10), dz).astype("float32")
                 version += "+continuidad"
         except Exception as e:
             print("radar satelital: sin cuadro anterior:", e)
-    # el núcleo intenso del cuadro actual (posible granizo) no se suaviza: queda acotado a la celda
-    try:
-        dz = R.combinar_nucleo(dz, dz10)
-        dz[dz < R.MIN_DBZ] = 0.0
-    except Exception as e:
-        print("radar satelital: sin núcleo:", e)
+    dz[dz < R.MIN_DBZ] = 0.0
     # ajuste en vivo con el radar real (Las Lajitas / Termas / Patquía) si hay imagen cerca de esta hora; si no, se
     # sigue usando la última tabla guardada, que pierde peso en 2 h
     ajuste, peso_aj = None, 0.0
@@ -325,14 +320,23 @@ def generar_radar(fs, ts, k13, kprev=None):
         anterior = None
     edad_ant = (ts.timestamp() - anterior.get("t", 0)) / 60.0 if anterior else 0.0
     try:
-        r = requests.get(f"{BACKEND}/api/goes/radar/referencia", params={"t": int(ts.timestamp())}, timeout=30)
-        radares = r.json().get("radares", []) if r.ok else []
-        ajuste = R.ajuste_en_vivo(dz, radares, bt13, anterior if edad_ant < 120 else None, edad_ant)
+        radares = R.referencia_colmax(BACKEND, int(ts.timestamp()), requests.get)
+        # el satélite pasa por el NOA ~6 min después de empezar el barrido: cada imagen de radar se compara con el cuadro
+        # del satélite más cercano a su hora (casi siempre el anterior, porque el radar llega con atraso)
+        grupos = [(dz, bt13, [f for f in radares if f["t"] > ts.timestamp() + 80 or dz_ant is None])]
+        if dz_ant is not None:
+            grupos.insert(0, (dz_ant, prev, [f for f in radares if f["t"] <= ts.timestamp() + 80]))
+        previa = anterior if edad_ant < 120 and (anterior or {}).get("ref") == "COLMAX" else None
+        edad = edad_ant
+        for d_sat, bt_sat, fs_r in grupos:
+            nueva = R.ajuste_en_vivo(d_sat, fs_r, bt_sat, previa, edad) if fs_r else None
+            if nueva:
+                nueva["ref"] = "COLMAX"; ajuste = previa = nueva; edad = 0.0
         if ajuste:
             ajuste["t"] = int(ts.timestamp())
     except Exception as e:
         print("radar satelital: sin ajuste en vivo:", e)
-    if ajuste is None and anterior and 0 <= edad_ant < 120:
+    if ajuste is None and anterior and anterior.get("ref") == "COLMAX" and 0 <= edad_ant < 120:
         ajuste = anterior
     if ajuste:
         dz, peso_aj = R.aplicar_ajuste(dz, ajuste, (ts.timestamp() - ajuste.get("t", ts.timestamp())) / 60.0)

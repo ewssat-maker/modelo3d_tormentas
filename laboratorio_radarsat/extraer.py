@@ -11,11 +11,12 @@ def uno(ts):
     sal = os.path.join(DIR, f"f_{int(ts.timestamp())}.npz")
     if os.path.exists(sal): return ts, "ya"
     fs = s3fs.S3FileSystem(anon=True)
-    def canal(nombre, producto="ABI-L2-CMIPF", var="CMI"):
-        try: ls = fs.ls(f"noaa-goes19/{producto}/{ts:%Y}/{ts.timetuple().tm_yday:03d}/{ts:%H}/")
+    def canal(nombre, producto="ABI-L2-CMIPF", var="CMI", t=None):
+        ts0 = t or ts
+        try: ls = fs.ls(f"noaa-goes19/{producto}/{ts0:%Y}/{ts0.timetuple().tm_yday:03d}/{ts0:%H}/")
         except FileNotFoundError: return None
         k = next((k for k in ls if (f"{nombre}_G19" in k or f"M6{nombre}_G19" in k or f"{nombre}-M6_G19" in k)
-                  and g._tiempo_archivo(k) and abs((g._tiempo_archivo(k) - ts).total_seconds()) < 60), None)
+                  and g._tiempo_archivo(k) and abs((g._tiempo_archivo(k) - ts0).total_seconds()) < 60), None)
         if not k: return None
         with xr.open_dataset(fs.open(k), engine="h5netcdf") as d:
             return g.recorte(d, R.PASO, var, caja=R.CAJA)[0].astype("float32")
@@ -27,6 +28,9 @@ def uno(ts):
     ht = canal("ACHAF", "ABI-L2-ACHAF", "HT")
     out["km"] = (g.tope_nitido(ht, bt13, R.PASO) if ht is not None else np.full_like(bt13, np.nan)).astype("float32")
     out["rayos"] = R.rayos_grilla(g._rayos_glm(fs, ts), bt13.shape).astype("float32")
+    ant = ts - dt.timedelta(minutes=10)                      # cuadro anterior: enfriamiento del tope y rayos previos
+    v = canal("C13", t=ant); out["bt13_prev"] = v if v is not None else np.full_like(bt13, np.nan)
+    out["rayos_prev"] = R.rayos_grilla(g._rayos_glm(fs, ant), bt13.shape).astype("float32")
     os.makedirs(DIR, exist_ok=True)
     np.savez_compressed(sal, **out)
     return ts, "ok"
