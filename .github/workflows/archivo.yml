@@ -1,0 +1,40 @@
+name: archivo-drive
+# Copia el histórico a Google Drive cada 2 horas. Va detrás de goes-imagenes (que dispara cron-job.org cada 10 min) porque el
+# schedule de Actions no es confiable; solo trabaja en la primera corrida de cada hora par. No demora ni frena a las imágenes.
+on:
+  workflow_run: {workflows: [goes-imagenes], types: [completed]}
+  workflow_dispatch:
+    inputs:
+      desde: {description: "Copias diarias desde (AAAA-MM-DD), opcional", required: false}
+permissions: {contents: read}
+concurrency: {group: archivo-drive, cancel-in-progress: false}
+jobs:
+  copiar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # variable del repositorio: mientras no exista, no se hace nada
+      ARCHIVO_DESTINO: ${{ vars.ARCHIVO_DESTINO }}
+    steps:
+      - id: toca
+        run: |
+          H=$(date -u +%-H); M=$(date -u +%-M)
+          if [ -n "$ARCHIVO_DESTINO" ] && { [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { [ $((H % 2)) = 0 ] && [ "$M" -lt 10 ]; }; }; then echo "si=1" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.toca.outputs.si
+        uses: actions/checkout@v4
+      - if: steps.toca.outputs.si
+        uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - if: steps.toca.outputs.si
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq rclone && pip install -q requests "psycopg[binary]"
+      - if: steps.toca.outputs.si
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          ARCHIVO_DB_URL: ${{ secrets.ARCHIVO_DB_URL }}
+          RCLONE_CONFIG_DRIVE_TYPE: drive
+          RCLONE_CONFIG_DRIVE_SCOPE: drive.file        # solo ve lo que él mismo sube, no el resto del Drive
+          RCLONE_CONFIG_DRIVE_CLIENT_ID: ${{ secrets.DRIVE_CLIENT_ID }}
+          RCLONE_CONFIG_DRIVE_CLIENT_SECRET: ${{ secrets.DRIVE_CLIENT_SECRET }}
+          RCLONE_CONFIG_DRIVE_TOKEN: ${{ secrets.DRIVE_TOKEN }}
+          DESDE: ${{ github.event.inputs.desde }}
+        run: python -m modelo3d.archivo ${DESDE:+--desde "$DESDE"}
