@@ -35,6 +35,9 @@ jobs:
           RCLONE_CONFIG_DRIVE_SCOPE: drive.file        # solo ve lo que él mismo sube, no el resto del Drive
           RCLONE_CONFIG_DRIVE_CLIENT_ID: ${{ secrets.DRIVE_CLIENT_ID }}
           RCLONE_CONFIG_DRIVE_CLIENT_SECRET: ${{ secrets.DRIVE_CLIENT_SECRET }}
-          RCLONE_CONFIG_DRIVE_TOKEN: ${{ secrets.DRIVE_TOKEN }}
+          DRIVE_REFRESH_TOKEN: ${{ secrets.DRIVE_REFRESH_TOKEN }}
           DESDE: ${{ github.event.inputs.desde }}
-        run: python -m modelo3d.archivo ${DESDE:+--desde "$DESDE"}
+        run: |
+          # con el permiso permanente (refresh token) rclone pide solo la llave de cada corrida
+          export RCLONE_CONFIG_DRIVE_TOKEN=$(jq -nc --arg r "$DRIVE_REFRESH_TOKEN" '{access_token:"x",token_type:"Bearer",refresh_token:$r,expiry:"2020-01-01T00:00:00Z"}')
+          python -m modelo3d.archivo ${DESDE:+--desde "$DESDE"}
