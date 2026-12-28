@@ -19,3 +19,16 @@ jobs:
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
           MODELO3D_TOKEN: ${{ secrets.MODELO3D_TOKEN }}
+  # Visible nítido propio (país a 1 km y NOA a 500 m). En paralelo, para que no espere a las otras bandas ni las demore.
+  visible:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - run: pip install -q numpy requests xarray h5netcdf s3fs h5py Pillow scipy
+      - run: python -m modelo3d.goes_visible
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          MODELO3D_TOKEN: ${{ secrets.MODELO3D_TOKEN }}
