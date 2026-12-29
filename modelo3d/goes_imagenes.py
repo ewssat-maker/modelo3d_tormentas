@@ -370,7 +370,8 @@ def generar_radar(fs, ts, k13, kprev=None):
                    "dlon_h": round(vx * R.PASO * 6, 4), "dlat_h": round(-vy * R.PASO * 6, 4)}
     cel = R.celdas(dz, umbral=40.0)                       # núcleos para el seguimiento de celdas (mismo método que el radar)
     png = a_png(R.colorear(R.suavizar(dz)))                # la que leen la lluvia en mm y el resto de la página
-    vista = a_png(R.colorear(R.detalle(R.aspecto_radar(R.tapar_huecos(dz_v if fus else dz), F.mover(bt13, h_km, 300.0)))))      # lo que se ve en el mapa: solo dibujo
+    try: vista = a_png(R.colorear(R.detalle(R.aspecto_radar(R.tapar_huecos(dz_v if fus else dz), F.mover(bt13, h_km, 300.0)))))      # lo que se ve en el mapa: solo dibujo
+    except Exception as e: print('vista de radar:', type(e).__name__, e); vista = None      # la imagen principal sale igual
     from PIL import Image
     w, h = Image.open(io.BytesIO(png)).size
     meta = {"banda": "radar", "canal": "C13+C08+C14+C15+ACHA+GLM", "nombre": BANDAS["radar"]["nombre"], "unidad": "dBZ", "w": w, "h": h,
@@ -400,7 +401,7 @@ def correr(bandas=None, n=None, subir=True):
                     res = generar_radar(fs, ts, key, todos.get(int(ts.timestamp()) - 600))
                     if subir:
                         enviar(banda, ts, *res[:2])
-                        try: enviar("radarvista", ts, res[2], {"bounds": res[1]["bounds"]})      # después de la principal: si falla, no la afecta
+                        try: res[2] and enviar("radarvista", ts, res[2], {"bounds": res[1]["bounds"]})      # después de la principal: si falla, no la afecta
                         except Exception as e: print("vista de radar:", type(e).__name__, e)
                     hechos += 1
                 resumen[banda] = {"archivos": len(archivos), "enviados": hechos}
