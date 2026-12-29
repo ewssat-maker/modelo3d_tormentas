@@ -8,12 +8,13 @@ comprimido (solo si está la variable ARCHIVO_DB_URL, un usuario de SOLO LECTURA
   <destino>/satelite/<tipo>/<año>/<mes>/<día>/referencia.json                  límites y escala de colores de cada cuadro
   <destino>/estaciones/<año>/<mes>/estaciones_20261228.csv.gz
   <destino>/radar/<año>/<mes>/radar_20261228.csv.gz
+  <destino>/radares_imagenes/<año>/<mes>/<día>/RMA11_COLMAX_20261228.zip   imágenes originales de cada radar y producto, con sus datos
 
 Uso:  python -m modelo3d.archivo                          lo que falta
       python -m modelo3d.archivo --desde 2026-12-01       además, las copias diarias desde esa fecha
 Variables: ARCHIVO_DESTINO (p. ej. drive:MetricPoint; también sirve una carpeta local), BACKEND_URL, ARCHIVO_DB_URL.
 rclone lee el permiso de RCLONE_CONFIG_DRIVE_*  (ver .github/workflows/archivo.yml)."""
-import os, sys, gzip, json, subprocess, tempfile, datetime as dt, requests
+import os, sys, io, gzip, json, shutil, subprocess, tempfile, time, zipfile, datetime as dt, requests
 
 BACKEND = os.environ.get("BACKEND_URL", "https://metricmoisture-backend.onrender.com").rstrip("/")
 DESTINO = os.environ.get("ARCHIVO_DESTINO", "").rstrip("/")
@@ -100,6 +101,56 @@ def copias_diarias(carpeta_tmp, desde=None):
     return n
 
 
+def radares_dia(d, carpeta):
+    """Baja las imágenes originales de los radares de un día (por tandas, del servidor) y las deja en un ZIP por radar y producto."""
+    zips, notas, despues, n = {}, {}, 0, 0
+    while True:
+        for intento in range(4):
+            try:
+                r = requests.get(f"{BACKEND}/api/radar/archivo", params={"dia": d.isoformat(), "despues": despues, "n": 150},
+                                 headers={"X-Token": os.environ["MODELO3D_TOKEN"]}, timeout=120); r.raise_for_status(); break
+            except requests.RequestException:
+                if intento == 3: raise
+                time.sleep(15)
+        with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+            ind = json.loads(z.read("indice.json"))
+            if not ind: break
+            for c in ind:
+                k = f"{c['radar']}_{c['producto']}"; m = c["meta"] or {}
+                try: t = dt.datetime.fromisoformat(m["observation_time"].replace("Z", "+00:00"))
+                except (KeyError, ValueError): t = dt.datetime.fromisoformat(c["creado"])
+                datos = z.read(str(c["id"]))
+                try: ext = extension(datos)
+                except ValueError: ext = "bin"
+                nom = f"{k}_{t.astimezone(AR):%Y%m%d_%H%M}ar_{t.astimezone(UTC):%H%M}utc_{c['id']}.{ext}"
+                if k not in zips: zips[k] = zipfile.ZipFile(os.path.join(carpeta, f"{k}_{d:%Y%m%d}.zip"), "w", zipfile.ZIP_STORED); notas[k] = {}
+                zips[k].writestr(nom, datos); notas[k][nom] = m; n += 1
+            despues = ind[-1]["id"]
+    for k, z in zips.items(): z.writestr("datos.json", json.dumps(notas[k], ensure_ascii=False)); z.close()
+    return n
+
+
+def radares_imagenes(desde=None):
+    """Un día cerrado por carpeta. `completo.json` se sube al final: si falta, el día se rehace. Devuelve (días, imágenes)."""
+    if not os.environ.get("MODELO3D_TOKEN"): print("imágenes de radares: sin MODELO3D_TOKEN, se omiten"); return 0, 0
+    hoy = dt.datetime.now(AR).date(); d = desde or hoy - dt.timedelta(days=3); dias = total = 0
+    while d < hoy:
+        rel = f"radares_imagenes/{d:%Y/%m/%d}"
+        if "completo.json" not in en_destino(rel):
+            loc = tempfile.mkdtemp()
+            try:
+                n = radares_dia(d, loc)
+                if n:
+                    rclone("copy", loc, f"{DESTINO}/{rel}", "--transfers", "4"); rclone("check", loc, f"{DESTINO}/{rel}", "--one-way")
+                    arch = sorted(os.listdir(loc)); marca = os.path.join(loc, "completo.json")
+                    with open(marca, "w") as f: json.dump({"dia": d.isoformat(), "imagenes": n, "archivos": arch}, f)
+                    rclone("copyto", marca, f"{DESTINO}/{rel}/completo.json"); dias += 1; total += n
+                print(f"imágenes de radares {d}: {n}", flush=True)
+            finally: shutil.rmtree(loc, ignore_errors=True)
+        d += dt.timedelta(days=1)
+    return dias, total
+
+
 def correr(desde=None):
     if not DESTINO: print("Archivo sin conectar: falta ARCHIVO_DESTINO. No se hace nada."); return
     fallas = []
@@ -118,6 +169,8 @@ def correr(desde=None):
             mb = sum(os.path.getsize(os.path.join(d, x)) for d, _, f in os.walk(tmp) for x in f) / 1e6
             print(f"subidos y verificados: {total} archivos, {mb:.1f} MB")
         else: print("nada nuevo para subir")
+    try: print("imágenes de radares (días, imágenes):", *radares_imagenes(desde))
+    except Exception as ex: fallas.append(f"imágenes de radares: {type(ex).__name__}: {ex}")
     if fallas: print("FALLAS:", "; ".join(fallas)); raise SystemExit(1)                   # la corrida queda en rojo y GitHub avisa por correo
 
 
