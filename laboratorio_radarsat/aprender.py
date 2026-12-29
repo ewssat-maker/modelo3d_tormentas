@@ -5,11 +5,13 @@ Uso diario (GitHub Actions, aprender.yml):  python3 -m laboratorio_radarsat.apre
   3. compara candidato y modelo actual en los cuadros nuevos, que ninguno de los dos vio;
   4. reemplaza fusion_ml.pkl solo si mejora, guardando el anterior en CARPETA/modelos/ para poder volver;
   5. suma las muestras nuevas a CARPETA/muestras/.
+La verdad usa dos fuentes, SINARAME y MapaSMN, pero MapaSMN cuenta solo en los radares donde ya demostró coincidir con lluvia (dos_fuentes.py).
 Para volver atrás:  python3 -m laboratorio_radarsat.aprender CARPETA --volver [AAAAMMDDHHMM]"""
 import sys, os, glob, json, pickle, shutil, datetime as dt, numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 from modelo3d import goes_radar as R, fusion as F
 from laboratorio_radarsat.entrenar_v2 import cuantiles, QS
+from laboratorio_radarsat import dos_fuentes as D2
 P = dict(max_iter=150, learning_rate=0.06, max_leaf_nodes=15, min_samples_leaf=1000, l2_regularization=5.0)
 UMBRALES = (20, 30, 40, 45)
 MIN_ECO, MIN_CUADROS, DIAS = 20000, 8, 30                 # sin tormenta suficiente no se compara ni se cambia nada
@@ -65,11 +67,23 @@ def referencia(backend, t):
     return [{"radar": f["radar"], "t": int(f["t"]), "grilla": R.radar_a_grilla(f, 236.0)} for f in r.json().get("radares", [])]
 
 
-def armar(k, backend):
-    """Un cuadro del satélite → (X con el radar atrasado como en vivo, verdad). None si falta algo."""
+def referencia_mapasmn(backend, t):
+    """COLMAX de MapaSMN guardado en Neon. Si el servidor no lo entrega, se aprende solo con el SINARAME."""
+    import requests, base64
+    try:
+        r = requests.get(f"{backend}/api/goes/radar/referencia", params={"t": int(t), "fuente": "mapasmn"}, timeout=40); r.raise_for_status()
+        return [{"radar": f["radar"], "t": int(f["t"]), "grilla": R.png_a_grilla(base64.b64decode(f["png"]), f["bbox"], f["radar"])}
+                for f in r.json().get("radares", []) if "png" in f]
+    except Exception as e:
+        print("sin MapaSMN:", type(e).__name__, e); return []
+
+
+def armar(k, backend, cal=None, pares=None):
+    """Un cuadro del satélite → (X con el radar atrasado como en vivo, verdad). None si falta algo.
+    `cal`: qué radares de MapaSMN están validados. `pares`: lista donde se dejan las dos fuentes de la misma hora para compararlas."""
     from laboratorio_radarsat.entrenar_v2 import sat, altura
-    to = k + 380; ver = [f for f in referencia(backend, to) if abs(f["t"] - to) <= 400]
-    if not ver: return None
+    to = k + 380; ver = [f for f in referencia(backend, to) if abs(f["t"] - to) <= 400]; mapa = [f for f in referencia_mapasmn(backend, to) if abs(f["t"] - to) <= 400]
+    if not ver and not any((cal or {}).get(f["radar"], {}).get("usa") for f in mapa): return None
     s = sat(k); h = altura(s); cer = (R._modelo() or {}).get("cerros")
     d = R.reflectividad_entrenada(s["bt13"], s["c08"], s["c14"], s["c15"], s["rayos"], s["km"], s["bt13_prev"], s["rayos_prev"])
     if d is None: return None
@@ -78,7 +92,13 @@ def armar(k, backend):
     for f in referencia(backend, to - atraso - 480):       # solo lo que ya había llegado a esa hora
         if f["t"] <= to - atraso: rs[f["radar"]] = f
     y = np.full(dz.shape, np.nan, "float32")
-    for f in ver: y = np.fmax(y, F.sin_cerros(f["grilla"], f["radar"], s["bt13"], cer))
+    sin, smn = ({f["radar"]: (f["t"], F.sin_cerros(f["grilla"], f["radar"], s["bt13"], cer)) for f in L} for L in (ver, mapa))
+    for q in sorted(set(sin) | set(smn)):
+        a, b = sin.get(q), smn.get(q)
+        if a and b and abs(a[0] - b[0]) > 120: b = None       # dos horas distintas no se promedian
+        if a and b and pares is not None: pares.append((q, a[1], b[1]))
+        v = D2.combinar(a and a[1], b and b[1], (cal or {}).get(q))
+        if v is not None: y = np.fmax(y, v)
     return F.rasgos(dz, s["bt13"], s["bt13_prev"], s["rayos"], h, fl, list(rs.values()), to, cer), y
 
 
@@ -106,16 +126,16 @@ def volver(carpeta, cual=None):
 
 
 def dia(carpeta, horas, backend, cuadros=None):
-    ahora = dt.datetime.now(dt.timezone.utc)
+    ahora = dt.datetime.now(dt.timezone.utc); cal, pares = D2.leer(carpeta), []      # la validación de los días anteriores
     if cuadros is None:
         from laboratorio_radarsat.extraer import uno
         t = (ahora - dt.timedelta(hours=1)).replace(minute=0, second=20, microsecond=0); cuadros = []
         for i in range(horas * 2):                          # un cuadro cada 30 min
             ts = t - dt.timedelta(minutes=30 * i)
             try:
-                if not referencia(backend, ts.timestamp() + 380): continue     # sin radar guardado (sin tormenta): no se baja el satélite
+                if not (referencia(backend, ts.timestamp() + 380) or (any(c.get("usa") for c in cal.values()) and referencia_mapasmn(backend, ts.timestamp() + 380))): continue     # sin radar guardado (sin tormenta): no se baja el satélite
                 if uno(ts)[1] not in ("ok", "ya"): continue
-                c = armar(int(ts.timestamp()), backend)
+                c = armar(int(ts.timestamp()), backend, cal, pares)
                 if c: cuadros.append((int(ts.timestamp()),) + c)
             except Exception as e: print("cuadro salteado", ts, type(e).__name__, e)
     inf = {"id": f"{ahora:%Y%m%d%H%M}", "cuadros": len(cuadros), "cambia": False, "motivo": "sin cuadros nuevos"}
@@ -133,6 +153,8 @@ def dia(carpeta, horas, backend, cuadros=None):
         # el grupo es un bloque de 6 h: cuadros seguidos no se reparten entre entrenamiento y prueba
         np.savez_compressed(f"{carpeta}/muestras/{ahora:%Y%m%d%H%M}.npz", X=np.concatenate([z[0] for z in Z]), y=np.concatenate([z[1] for z in Z]),
                             w=np.concatenate([z[2] for z in Z]), g=np.concatenate([np.full(len(z[1]), k // 21600) for z, (k, _, _) in zip(Z, cuadros)]))
+    try: inf["mapasmn"] = {q: {n: c.get(n) for n in ("usa", "motivo", "con_lluvia", "csi", "area")} for q, c in D2.guardar_dia(carpeta, inf["id"], pares).items()}
+    except Exception as e: print("comparación de fuentes salteada:", type(e).__name__, e)      # nunca frena el aprendizaje
     with open(carpeta + "/historial.jsonl", "a") as f: f.write(json.dumps(inf) + "\n")
     print(json.dumps(inf)); return inf
 
