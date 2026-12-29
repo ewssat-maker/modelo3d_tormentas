@@ -11,7 +11,7 @@ concurrency: {group: archivo-drive, cancel-in-progress: false}
 jobs:
   copiar:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 120
     env:
       # variable del repositorio: mientras no exista, no se hace nada
       ARCHIVO_DESTINO: ${{ vars.ARCHIVO_DESTINO }}
@@ -31,6 +31,7 @@ jobs:
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
           ARCHIVO_DB_URL: ${{ secrets.ARCHIVO_DB_URL }}
+          MODELO3D_TOKEN: ${{ secrets.MODELO3D_TOKEN }}      # imágenes originales de los radares
           RCLONE_CONFIG_DRIVE_TYPE: drive
           RCLONE_CONFIG_DRIVE_SCOPE: drive.file        # solo ve lo que él mismo sube, no el resto del Drive
           RCLONE_CONFIG_DRIVE_CLIENT_ID: ${{ secrets.DRIVE_CLIENT_ID }}
