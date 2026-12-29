@@ -1,13 +1,29 @@
 name: aprender-radar-noa
 on:
-  schedule: [{cron: "40 9 * * *"}]          # todos los días 6:40 de Argentina
+  # Una vez por día desde las 6:40 de Argentina. Va detrás de goes-imagenes (que dispara cron-job.org cada 10 min) porque el
+  # schedule de Actions no es confiable: la primera corrida después de esa hora hace el trabajo; si falla, lo reintenta la siguiente.
+  workflow_run: {workflows: [goes-imagenes], types: [completed]}
   workflow_dispatch:
     inputs:
       volver: {description: "Volver a un modelo anterior: 'ultimo' o AAAAMMDDHHMM", required: false}
 permissions: {contents: write}
 concurrency: {group: aprender-radar-noa, cancel-in-progress: false}
 jobs:
+  toca:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs: {si: "${{ steps.v.outputs.si }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: aprendizaje, sparse-checkout: historial.jsonl, sparse-checkout-cone-mode: false}
+      - id: v
+        run: |
+          HOY=$(date -u +%Y%m%d)0940; AHORA=$(date -u +%Y%m%d%H%M); ULT=$(tail -n1 historial.jsonl 2>/dev/null | jq -r '.id // 0')
+          echo "último aprendizaje: $ULT · ahora: $AHORA"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { [ "$AHORA" -ge "$HOY" ] && [ "${ULT:-0}" -lt "$HOY" ]; }; then echo "si=1" >> "$GITHUB_OUTPUT"; fi
   aprender:
+    needs: toca
+    if: needs.toca.outputs.si == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

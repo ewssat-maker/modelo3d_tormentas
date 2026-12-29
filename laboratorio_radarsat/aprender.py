@@ -58,11 +58,11 @@ def conviene(act, nue, n_cuadros):
 
 # ---------- datos ----------
 def referencia(backend, t):
-    """Cuadros del SINARAME guardados en la base cerca de `t` (ruta pública del servidor). Los del SINARAME caen en minutos
-    redondos de a 10; los de WebMet (barrido bajo) no, y se descartan: son otro producto."""
+    """Cuadros del SINARAME guardados en la base cerca de `t` (ruta pública del servidor). `fuente=sinarame` lee la tabla
+    propia del SINARAME (máxima de columna): las otras fuentes de radar son del barrido bajo, otro producto."""
     import requests
-    r = requests.get(f"{backend}/api/goes/radar/referencia", params={"t": int(t)}, timeout=40); r.raise_for_status()
-    return [{"radar": f["radar"], "t": int(f["t"]), "grilla": R.radar_a_grilla(f, 236.0)} for f in r.json().get("radares", []) if int(f["t"]) % 600 == 0]
+    r = requests.get(f"{backend}/api/goes/radar/referencia", params={"t": int(t), "fuente": "sinarame"}, timeout=40); r.raise_for_status()
+    return [{"radar": f["radar"], "t": int(f["t"]), "grilla": R.radar_a_grilla(f, 236.0)} for f in r.json().get("radares", [])]
 
 
 def armar(k, backend):
