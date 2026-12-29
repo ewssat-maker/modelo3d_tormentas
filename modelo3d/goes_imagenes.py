@@ -243,7 +243,10 @@ def generar_radar(fs, ts, k13, kprev=None):
     """Radar satelital de un barrido: PNG + metadatos (ver modelo3d/goes_radar.py)."""
     import xarray as xr
     from modelo3d import goes_radar as R
+    from modelo3d import fusion as F
     c, paso = R.CAJA, R.PASO
+    # el SINARAME se pide en paralelo mientras se baja el satélite: el cuadro nunca lo espera
+    pedido = F.Pedido(BACKEND, ts.timestamp() + 380, requests.get) if os.environ.get("FUSION_NOA", "1") != "0" else None
     def canal(nombre, tsx, key=None, producto="ABI-L2-CMIPF", var="CMI"):
         if key is None:                                   # mismo barrido (misma hora de inicio) en la carpeta de esa hora
             try: ls = fs.ls(f"noaa-goes19/{producto}/{tsx:%Y}/{tsx.timetuple().tm_yday:03d}/{tsx:%H}/")
@@ -287,10 +290,10 @@ def generar_radar(fs, ts, k13, kprev=None):
         if d is None:
             d, ver = R.reflectividad(bt13, bt08, bt14, bt15, bt_ant, ry), "fisico"
         d = R.corregir_paralaje(d, lat2d, lon2d, h)
-        return d, ver, ry10
+        return d, ver, ry10, h, bt_ant
 
     bt13 = canal("C13", ts, k13)
-    dz, version, ry = estimar(ts, k13, bt13)
+    dz, version, ry, h_km, bt_ant = estimar(ts, k13, bt13)
     dz_ant = None                                         # estimación del cuadro anterior, sin correr (para comparar con el radar)
     prev = canal("C13", ts - dt.timedelta(minutes=10), kprev) if kprev else None
     fl = None
@@ -311,6 +314,11 @@ def generar_radar(fs, ts, k13, kprev=None):
         except Exception as e:
             print("radar satelital: sin cuadro anterior:", e)
     dz[dz < R.MIN_DBZ] = 0.0
+    # segunda capa: lo aprendido del SINARAME (modelo3d/fusion.py). Usa solo lo que ya había llegado
+    # Va solo a la imagen que se dibuja (`vista`): el campo original sigue intacto para celdas, avisos y lluvia en mm
+    fus, dz_v = None, dz
+    if pedido is not None:
+        dz_v, fus = F.aplicar(dz, bt13, bt_ant, ry, h_km, fl, pedido.listo(), ts.timestamp() + 380, (R._modelo() or {}).get("cerros"))
     # ajuste en vivo con el radar real (Las Lajitas / Termas / Patquía) si hay imagen cerca de esta hora; si no, se
     # sigue usando la última tabla guardada, que pierde peso en 2 h
     ajuste, peso_aj = None, 0.0
@@ -347,7 +355,8 @@ def generar_radar(fs, ts, k13, kprev=None):
     try:
         r = requests.get(f"{BACKEND}/api/goes/radar/estaciones", params={"t": int(ts.timestamp())}, timeout=20)
         if r.ok:
-            dz, n_est = R.corregir_estaciones(dz, lat2d, lon2d, r.json().get("estaciones"), ry)
+            est = r.json().get("estaciones")
+            dz, n_est = R.corregir_estaciones(dz, lat2d, lon2d, est, ry); dz_v, _ = R.corregir_estaciones(dz_v, lat2d, lon2d, est, ry)
     except Exception as e:
         print("radar satelital: sin datos de estaciones:", e)
     # movimiento de las tormentas (para correr la imagen a la hora actual en el visor)
@@ -360,14 +369,15 @@ def generar_radar(fs, ts, k13, kprev=None):
                    "norte_kmh": round(-vy * R.PASO * 110.57 * 6, 1),
                    "dlon_h": round(vx * R.PASO * 6, 4), "dlat_h": round(-vy * R.PASO * 6, 4)}
     cel = R.celdas(dz, umbral=40.0)                       # núcleos para el seguimiento de celdas (mismo método que el radar)
-    png = a_png(R.colorear(R.suavizar(dz)))
+    png = a_png(R.colorear(R.suavizar(dz)))                # la que leen la lluvia en mm y el resto de la página
+    vista = a_png(R.colorear(R.detalle(R.aspecto_radar(R.tapar_huecos(dz_v if fus else dz), F.mover(bt13, h_km, 300.0)))))      # lo que se ve en el mapa: solo dibujo
     from PIL import Image
     w, h = Image.open(io.BytesIO(png)).size
     meta = {"banda": "radar", "canal": "C13+C08+C14+C15+ACHA+GLM", "nombre": BANDAS["radar"]["nombre"], "unidad": "dBZ", "w": w, "h": h,
             "bounds": [[c[0], c[2]], [c[1], c[3]]], "leyenda": [[a, b] for a, b in R.PALETA_RADAR],
             "max_dbz": round(float(dz.max()), 1), "rayos": int(len(ry.nonzero()[0]) > 0), "celdas": cel,
-            "version": version, "estaciones_secas": n_est, "mov": mov, "ajuste": ajuste, "ajuste_peso": peso_aj}
-    return png, meta
+            "version": version, "estaciones_secas": n_est, "mov": mov, "ajuste": ajuste, "ajuste_peso": peso_aj, "fusion": fus}
+    return png, meta, vista
 
 
 def correr(bandas=None, n=None, subir=True):
@@ -388,7 +398,10 @@ def correr(bandas=None, n=None, subir=True):
                 todos = {int(t.timestamp()): k for t, k in archivos}
                 for ts, key in nuevos:
                     res = generar_radar(fs, ts, key, todos.get(int(ts.timestamp()) - 600))
-                    if subir: enviar(banda, ts, *res)
+                    if subir:
+                        enviar(banda, ts, *res[:2])
+                        try: enviar("radarvista", ts, res[2], {"bounds": res[1]["bounds"]})      # después de la principal: si falla, no la afecta
+                        except Exception as e: print("vista de radar:", type(e).__name__, e)
                     hechos += 1
                 resumen[banda] = {"archivos": len(archivos), "enviados": hechos}
                 continue

@@ -1,0 +1,145 @@
+"""Aprendizaje continuo del Radar NOA (modelo3d/fusion.py) con los cuadros del SINARAME guardados en la base.
+Uso diario (GitHub Actions, aprender.yml):  python3 -m laboratorio_radarsat.aprender CARPETA [--horas 24]
+  1. arma los cuadros nuevos: satélite (NOAA) + radar que había en ese momento + el radar que llegó después = la verdad;
+  2. entrena un candidato con las muestras de los días ANTERIORES (hasta 30);
+  3. compara candidato y modelo actual en los cuadros nuevos, que ninguno de los dos vio;
+  4. reemplaza fusion_ml.pkl solo si mejora, guardando el anterior en CARPETA/modelos/ para poder volver;
+  5. suma las muestras nuevas a CARPETA/muestras/.
+Para volver atrás:  python3 -m laboratorio_radarsat.aprender CARPETA --volver [AAAAMMDDHHMM]"""
+import sys, os, glob, json, pickle, shutil, datetime as dt, numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor
+from modelo3d import goes_radar as R, fusion as F
+from laboratorio_radarsat.entrenar_v2 import cuantiles, QS
+P = dict(max_iter=150, learning_rate=0.06, max_leaf_nodes=15, min_samples_leaf=1000, l2_regularization=5.0)
+UMBRALES = (20, 30, 40, 45)
+MIN_ECO, MIN_CUADROS, DIAS = 20000, 8, 30                 # sin tormenta suficiente no se compara ni se cambia nada
+
+
+def muestrear(X, y, semilla):
+    """Píxeles con peso: todos los ecos fuertes y una parte del resto."""
+    ok = np.isfinite(y) & np.isfinite(X[..., 0]); hay = (X[..., 1] > 0) | (np.nan_to_num(X[..., 10]) > 0) | (X[..., 4] < 250) | (y >= 18)
+    p = np.where(y >= 40, 0.5, np.where(y >= 18, 0.25, 0.06)) * hay
+    m = ok & (np.random.default_rng(semilla).random(y.shape) < p)
+    return X[m].astype("float16"), y[m].astype("float16"), (1 / p[m]).astype("float32")
+
+
+def entrenar(X, y, w, g):
+    """Dos variantes: con radar y solo satélite. La escala de dBZ sale de predicciones sobre cuadros no vistos."""
+    out, gs = {}, np.unique(g)
+    if len(gs) < 3: raise ValueError("hacen falta al menos 3 grupos para entrenar")
+    for parte in ("con", "sin"):
+        q = np.isfinite(X[:, 7]) if parte == "con" else np.ones(len(y), bool)
+        A = X[q].astype("float32") if parte == "con" else X[q][:, :F.N_SAT].astype("float32")
+        b, c, h = y[q].astype("float32"), w[q], g[q]; oof = np.zeros(len(b), "float32")
+        for i in range(3):
+            te = np.isin(h, gs[i::3])
+            oof[te] = HistGradientBoostingRegressor(**P).fit(A[~te], b[~te], sample_weight=c[~te]).predict(A[te])
+        out[parte] = {"reg": HistGradientBoostingRegressor(**P).fit(A, b, sample_weight=c), "q_x": cuantiles(oof, c, QS), "q_y": cuantiles(b, c, QS)}
+    return out
+
+
+def puntos(verdad, est):
+    """Por umbral: aciertos, falsas, perdidos, área del radar, área estimada (tolerancia ~6 km)."""
+    ok = np.isfinite(verdad); g, d = np.where(ok, verdad, 0), np.where(ok, est, 0); gm, dm = R._filtro(g, 3, np.max), R._filtro(d, 3, np.max)
+    return np.array([[((d >= u) & (gm >= u)).sum(), ((d >= u) & (gm < u)).sum(), ((g >= u) & (dm < u)).sum(), (g >= u).sum(), (d >= u).sum()] for u in UMBRALES], float)
+
+
+def csi(a): return a[:, 0] / np.maximum(a[:, 0] + a[:, 1] + a[:, 2], 1)
+
+
+def conviene(act, nue, n_cuadros):
+    """(bool, motivo). Mejora media ≥ 0,005 de CSI, sin empeorar más de 0,01 en ningún umbral ni inflar el área fuerte."""
+    if n_cuadros < MIN_CUADROS or nue[1, 3] < MIN_ECO: return False, "sin tormenta suficiente para comparar"
+    usa = nue[:, 3] >= 500; d = (csi(nue) - csi(act))[usa]; area = nue[2, 4] / max(nue[2, 3], 1)
+    if d.min() < -0.01: return False, f"empeora en un umbral ({d.min():+.3f})"
+    if nue[2, 3] >= 500 and not 0.5 <= area <= 1.6: return False, f"área ≥40 dBZ fuera de rango ({area:.2f})"
+    return bool(d.mean() >= 0.005), f"cambio medio de CSI {d.mean():+.3f}"
+
+
+# ---------- datos ----------
+def referencia(backend, t):
+    """Cuadros del SINARAME guardados en la base cerca de `t` (ruta pública del servidor). Los del SINARAME caen en minutos
+    redondos de a 10; los de WebMet (barrido bajo) no, y se descartan: son otro producto."""
+    import requests
+    r = requests.get(f"{backend}/api/goes/radar/referencia", params={"t": int(t)}, timeout=40); r.raise_for_status()
+    return [{"radar": f["radar"], "t": int(f["t"]), "grilla": R.radar_a_grilla(f, 236.0)} for f in r.json().get("radares", []) if int(f["t"]) % 600 == 0]
+
+
+def armar(k, backend):
+    """Un cuadro del satélite → (X con el radar atrasado como en vivo, verdad). None si falta algo."""
+    from laboratorio_radarsat.entrenar_v2 import sat, altura
+    to = k + 380; ver = [f for f in referencia(backend, to) if abs(f["t"] - to) <= 400]
+    if not ver: return None
+    s = sat(k); h = altura(s); cer = (R._modelo() or {}).get("cerros")
+    d = R.reflectividad_entrenada(s["bt13"], s["c08"], s["c14"], s["c15"], s["rayos"], s["km"], s["bt13_prev"], s["rayos_prev"])
+    if d is None: return None
+    dz = R.corregir_paralaje(d, F.LAT, F.LON, h); fl = R.movimiento(s["bt13_prev"], s["bt13"])
+    atraso = np.random.default_rng(k).uniform(12, 35) * 60; rs = {}
+    for f in referencia(backend, to - atraso - 480):       # solo lo que ya había llegado a esa hora
+        if f["t"] <= to - atraso: rs[f["radar"]] = f
+    y = np.full(dz.shape, np.nan, "float32")
+    for f in ver: y = np.fmax(y, F.sin_cerros(f["grilla"], f["radar"], s["bt13"], cer))
+    return F.rasgos(dz, s["bt13"], s["bt13_prev"], s["rayos"], h, fl, list(rs.values()), to, cer), y
+
+
+def cargar_muestras(carpeta):
+    L = sorted(glob.glob(carpeta + "/muestras/*.npz"))[-DIAS:]; D = [np.load(p) for p in L]
+    return tuple(np.concatenate([d[n] for d in D]) for n in ("X", "y", "w", "g")) if D else None
+
+
+def guardar(m, ruta):
+    with open(ruta + ".tmp", "wb") as f: pickle.dump(m, f, protocol=4)
+    os.replace(ruta + ".tmp", ruta)
+
+
+def reemplazar(m, carpeta):
+    os.makedirs(carpeta + "/modelos", exist_ok=True)
+    if os.path.exists(F.ARCHIVO): shutil.copy(F.ARCHIVO, f"{carpeta}/modelos/{F.modelo().get('id', '000000000000')}.pkl")
+    guardar(m, F.ARCHIVO)
+    for p in sorted(glob.glob(carpeta + "/modelos/*.pkl"))[:-10]: os.remove(p)       # quedan los últimos 10
+
+
+def volver(carpeta, cual=None):
+    L = sorted(glob.glob(carpeta + "/modelos/*.pkl")); L = [p for p in L if cual in os.path.basename(p)] if cual else L
+    if not L: raise SystemExit("no hay un modelo guardado para volver")
+    shutil.copy(L[-1], F.ARCHIVO); print("se volvió a", L[-1])
+
+
+def dia(carpeta, horas, backend, cuadros=None):
+    ahora = dt.datetime.now(dt.timezone.utc)
+    if cuadros is None:
+        from laboratorio_radarsat.extraer import uno
+        t = (ahora - dt.timedelta(hours=1)).replace(minute=0, second=20, microsecond=0); cuadros = []
+        for i in range(horas * 2):                          # un cuadro cada 30 min
+            ts = t - dt.timedelta(minutes=30 * i)
+            try:
+                if not referencia(backend, ts.timestamp() + 380): continue     # sin radar guardado (sin tormenta): no se baja el satélite
+                if uno(ts)[1] not in ("ok", "ya"): continue
+                c = armar(int(ts.timestamp()), backend)
+                if c: cuadros.append((int(ts.timestamp()),) + c)
+            except Exception as e: print("cuadro salteado", ts, type(e).__name__, e)
+    inf = {"id": f"{ahora:%Y%m%d%H%M}", "cuadros": len(cuadros), "cambia": False, "motivo": "sin cuadros nuevos"}
+    if cuadros:
+        M = cargar_muestras(carpeta); act = F.modelo(); inf["motivo"] = "primeras muestras, todavía no hay con qué entrenar"
+        if M is not None and act:
+            try:
+                nue = entrenar(*M); nue.update(id=inf["id"], muestras=len(M[1]))
+                T = {n: sum(puntos(y, F.predecir(m, X)) for _, X, y in cuadros) for n, m in (("actual", act), ("nuevo", nue))}
+                inf["cambia"], inf["motivo"] = conviene(T["actual"], T["nuevo"], len(cuadros))
+                inf["csi"] = {n: [round(float(v), 3) for v in csi(a)] for n, a in T.items()}
+                if inf["cambia"]: reemplazar(nue, carpeta)
+            except ValueError as e: inf["motivo"] = str(e)
+        Z = [muestrear(X, y, k) for k, X, y in cuadros]; os.makedirs(carpeta + "/muestras", exist_ok=True)
+        # el grupo es un bloque de 6 h: cuadros seguidos no se reparten entre entrenamiento y prueba
+        np.savez_compressed(f"{carpeta}/muestras/{ahora:%Y%m%d%H%M}.npz", X=np.concatenate([z[0] for z in Z]), y=np.concatenate([z[1] for z in Z]),
+                            w=np.concatenate([z[2] for z in Z]), g=np.concatenate([np.full(len(z[1]), k // 21600) for z, (k, _, _) in zip(Z, cuadros)]))
+    with open(carpeta + "/historial.jsonl", "a") as f: f.write(json.dumps(inf) + "\n")
+    print(json.dumps(inf)); return inf
+
+
+if __name__ == "__main__":
+    c = sys.argv[1]; os.makedirs(c, exist_ok=True)
+    if "--volver" in sys.argv:
+        i = sys.argv.index("--volver"); volver(c, sys.argv[i + 1] if len(sys.argv) > i + 1 else None)
+    else:
+        dia(c, int(sys.argv[sys.argv.index("--horas") + 1]) if "--horas" in sys.argv else 24, os.environ["BACKEND_URL"].rstrip("/"))

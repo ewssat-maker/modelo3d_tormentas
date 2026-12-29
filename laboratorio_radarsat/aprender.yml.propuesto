@@ -1,0 +1,30 @@
+# PROPUESTO, INACTIVO: para activarlo hay que moverlo a .github/workflows/aprender.yml
+name: aprender-radar-noa
+on:
+  schedule: [{cron: "40 9 * * *"}]          # todos los días 6:40 de Argentina
+  workflow_dispatch:
+    inputs:
+      volver: {description: "Volver a un modelo anterior: 'ultimo' o AAAAMMDDHHMM", required: false}
+permissions: {contents: write}
+concurrency: {group: aprender-radar-noa, cancel-in-progress: false}
+jobs:
+  aprender:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4          # muestras, modelos anteriores e historial viven en una rama aparte
+        with: {ref: aprendizaje, path: aprendizaje}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13", cache: pip}
+      - run: pip install -r requirements.txt
+      - env: {BACKEND_URL: "${{ secrets.BACKEND_URL }}", VOLVER: "${{ inputs.volver }}"}
+        run: |
+          if [ "$VOLVER" = ultimo ]; then python -m laboratorio_radarsat.aprender aprendizaje --volver
+          elif [ -n "$VOLVER" ]; then python -m laboratorio_radarsat.aprender aprendizaje --volver "$VOLVER"
+          else python -m laboratorio_radarsat.aprender aprendizaje --horas 24; fi
+      - run: |
+          git config --global user.name "aprender-radar-noa"; git config --global user.email "actions@users.noreply.github.com"
+          (cd aprendizaje && git add -A && (git diff --cached --quiet || (git commit -qm "Aprendizaje $(date -u +%F)" && git push)))
+          git add modelo3d/fusion_ml.pkl
+          git diff --cached --quiet || (git commit -qm "Radar NOA: modelo renovado $(date -u +%F)" && git pull -q --rebase && git push)

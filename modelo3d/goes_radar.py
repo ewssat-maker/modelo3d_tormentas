@@ -172,6 +172,48 @@ def suavizar(dz, factor=2):
     return up
 
 
+def detalle(dz, factor=2):
+    """Pasa la estimación al doble de resolución por interpolación dentro del eco, sin promediarla antes (suavizar() la
+    promedia dos veces y le saca intensidad y detalle)."""
+    from PIL import Image
+    v = dz.astype("float32"); h, w = v.shape; eco = (v >= MIN_DBZ).astype("float32")
+    am = lambda a: np.asarray(Image.fromarray(a, "F").resize((w * factor, h * factor), Image.BILINEAR))
+    n = am(eco); up = am(np.where(eco > 0, v, 0).astype("float32")) / np.maximum(n, 1e-3)      # el borde no se destiñe
+    return np.where(n >= 0.5, up, 0.0).astype("float32")
+
+
+# Aspecto de radar. Variación fina (desvío, en dBZ, respecto del promedio de ~10 km) según el nivel de dBZ, medida en las
+# imágenes de máxima de columna de WebMet guardadas (laboratorio_radarsat/aspecto.py), y la que ya trae la estimación.
+ASPECTO = {"nivel": [18, 22, 26, 30, 34, 38], "radar": [0.7, 1.5, 2.5, 3.1, 3.0, 3.1], "propio": [0.5, 1.0, 1.7, 2.3, 2.6, 2.8]}
+
+
+def tapar_huecos(dz):
+    """SOLO DIBUJO: los puntos sueltos que la corrección de paralaje deja vacíos adentro de una tormenta toman la mediana
+    de sus 8 vecinos. Solo sube huecos (≥6 dBZ por debajo de la mediana): no baja ningún máximo ni agranda el eco."""
+    out = dz.astype("float32")
+    for _ in range(2):
+        p = np.pad(out, 1, mode="edge"); H, W = out.shape
+        v = np.stack([p[1 + a:H + 1 + a, 1 + b:W + 1 + b] for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b])
+        med = np.sort(v, 0)[3]                             # mediana baja: hacen falta 5 vecinos con ese valor o más
+        out = np.where(out < med - 6, med, out)
+    return out
+
+
+def aspecto_radar(dz, bt_real, techo=39.4):
+    """SOLO DIBUJO: le da a la imagen la variación fina de un radar. El dibujo del detalle sale del infrarrojo de 2 km del
+    mismo barrido (más frío que su entorno = más eco), no de números al azar: por eso se mueve con las nubes y no parpadea.
+    Lo aprendido de WebMet es solo cuánto varía. Los puntos de 40 dBZ o más no se tocan, ninguno llega a 40 por la
+    textura, y no aparecen ni desaparecen ecos. No usar para celdas, avisos ni lluvia."""
+    b = np.nan_to_num(bt_real, nan=300.0).astype("float32"); eco = dz >= MIN_DBZ
+    m, _ = _caja(b, 2); d = m - b; v, _ = _caja(d ** 2, 5)
+    p = np.clip(d / np.maximum(np.sqrt(np.maximum(v, 0)), 0.35), -2, 2)
+    falta = np.sqrt(np.maximum(np.square(ASPECTO["radar"]) - np.square(ASPECTO["propio"]), 0))
+    t = p * np.interp(dz, ASPECTO["nivel"], falta) * np.clip((40.0 - dz) / 3.0, 0, 1)
+    c, _ = _caja(np.where(eco, t, np.nan), 4); t = t - np.nan_to_num(c)                      # sin sesgo: no sube ni baja la zona
+    out = np.where(dz >= 40, dz, np.clip(dz + t, MIN_DBZ, techo))
+    return np.where(eco, out, 0.0).astype("float32")
+
+
 def celdas(dz, umbral=40.0, min_px=4):
     """Celdas de tormenta (≥ umbral dBZ) como las del radar: centro ponderado, dBZ máximo y área."""
     H, W = dz.shape
