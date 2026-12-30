@@ -54,7 +54,9 @@ def conviene(act, nue, n_cuadros):
     if n_cuadros < MIN_CUADROS or nue[1, 3] < MIN_ECO: return False, "sin tormenta suficiente para comparar"
     usa = nue[:, 3] >= 500; d = (csi(nue) - csi(act))[usa]; area = nue[2, 4] / max(nue[2, 3], 1)
     if d.min() < -0.01: return False, f"empeora en un umbral ({d.min():+.3f})"
-    if nue[2, 3] >= 500 and not 0.5 <= area <= 1.6: return False, f"área ≥40 dBZ fuera de rango ({area:.2f})"
+    if nue[2, 3] >= 500 and not 0.5 <= area <= 1.6:        # fuera de rango solo frena si además es peor que la del actual
+        lejos = lambda r: abs(np.log(max(r, 0.01)))
+        if lejos(area) > lejos(act[2, 4] / max(act[2, 3], 1)) + 0.05: return False, f"área ≥40 dBZ peor que la actual ({area:.2f})"
     return bool(d.mean() >= 0.005), f"cambio medio de CSI {d.mean():+.3f}"
 
 

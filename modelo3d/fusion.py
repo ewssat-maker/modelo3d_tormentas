@@ -53,6 +53,15 @@ def rasgos(dz_sat, bt, bt_prev, rayos, h, flujo, radares, t_obs, cerros=None):
     return np.stack(X + q, -1).astype("float32")
 
 
+def ensanchar_nucleos(dz, sat, radio=3, caida=1.5, tope=46.0):
+    """Los núcleos de 50 dBZ o más del satélite salen más chicos que en el radar: se les agrega un borde de `radio` px (~6 km)
+    que baja `caida` dBZ por km y nunca pasa de `tope`, así no se pinta eco de granizo donde no lo había. El centro no cambia."""
+    n = np.where(sat >= 50, sat, 0).astype("float32"); borde = np.zeros_like(dz)
+    for i in range(1, radio + 1):
+        h = R._filtro(n, i, np.max); borde = np.maximum(borde, np.where(h > 0, h - caida * 2 * i, 0))
+    return np.maximum(dz, np.minimum(borde, tope)).astype("float32")
+
+
 def predecir(m, X):
     """dBZ final. Sin radar en un punto se usa la variante "solo satélite"."""
     rad = np.isfinite(X[..., 7]); out = np.zeros(rad.shape, "float32")
@@ -67,6 +76,7 @@ def predecir(m, X):
     # los núcleos del satélite no se tocan: 40 dBZ o más queda igual, y nada nuevo llega a 40 (de 34 a 40 se pasa de a poco)
     sat = X[..., 0]; r = np.clip((sat - 34.0) / 6.0, 0, 1)
     out = np.where(sat >= 40, sat, np.minimum((1 - r) * mz + r * np.maximum(sat, mz), 39.4)).astype("float32")
+    if out.ndim == 2: out = ensanchar_nucleos(out, sat)      # hace falta la imagen entera, no puntos sueltos
     out[out < R.MIN_DBZ] = 0.0
     return out
 
