@@ -109,6 +109,19 @@ def ultimas_sinarame(backend, t_obs, obtener):
     return out
 
 
+def para_ajuste(radares, bt, flujo, t_obs, cerros=None, maximo=40.0):
+    """Las imágenes del SINARAME listas para el ajuste en vivo (goes_radar.ajuste_en_vivo): sin cerros y corridas hasta la
+    hora del satélite con el movimiento de las tormentas. Las de más de `maximo` minutos no se usan."""
+    out = []
+    for f in radares or []:
+        at = (t_obs - f["t"]) / 60.0
+        if not -8 <= at <= maximo: continue
+        g = sin_cerros(f["grilla"], f["radar"], bt, cerros); ok = np.isfinite(g); a = np.where(ok, g, 0).astype("float32")
+        if flujo is not None and abs(at) > 1: a = R.adveccion(a, flujo, at)
+        out.append({"radar": f["radar"], "t": f["t"], "grilla": np.where(ok, a, np.nan).astype("float32")})
+    return out
+
+
 class Pedido:
     """Pide el SINARAME en paralelo mientras se baja el satélite. El cuadro NUNCA lo espera: si al terminar el satélite la
     respuesta no llegó, sale sin ella (y el modelo usa la variante "solo satélite")."""

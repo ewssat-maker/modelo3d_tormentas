@@ -319,7 +319,7 @@ def generar_radar(fs, ts, k13, kprev=None):
     fus, dz_v = None, dz
     if pedido is not None:
         dz_v, fus = F.aplicar(dz, bt13, bt_ant, ry, h_km, fl, pedido.listo(), ts.timestamp() + 380, (R._modelo() or {}).get("cerros"))
-    # ajuste en vivo con el radar real (Las Lajitas / Termas / Patquía) si hay imagen cerca de esta hora; si no, se
+    # ajuste en vivo con el SINARAME (Las Lajitas / Termas / Patquía) si su imagen tiene menos de 40 min; si no, se
     # sigue usando la última tabla guardada, que pierde peso en 2 h
     ajuste, peso_aj = None, 0.0
     try:
@@ -328,23 +328,16 @@ def generar_radar(fs, ts, k13, kprev=None):
         anterior = None
     edad_ant = (ts.timestamp() - anterior.get("t", 0)) / 60.0 if anterior else 0.0
     try:
-        radares = R.referencia_colmax(BACKEND, int(ts.timestamp()), requests.get)
-        # el satélite pasa por el NOA ~6 min después de empezar el barrido: cada imagen de radar se compara con el cuadro
-        # del satélite más cercano a su hora (casi siempre el anterior, porque el radar llega con atraso)
-        grupos = [(dz, bt13, [f for f in radares if f["t"] > ts.timestamp() + 80 or dz_ant is None])]
-        if dz_ant is not None:
-            grupos.insert(0, (dz_ant, prev, [f for f in radares if f["t"] <= ts.timestamp() + 80]))
-        previa = anterior if edad_ant < 120 and (anterior or {}).get("ref") == "COLMAX" else None
-        edad = edad_ant
-        for d_sat, bt_sat, fs_r in grupos:
-            nueva = R.ajuste_en_vivo(d_sat, fs_r, bt_sat, previa, edad) if fs_r else None
-            if nueva:
-                nueva["ref"] = "COLMAX"; ajuste = previa = nueva; edad = 0.0
+        # la misma imagen del SINARAME que usa la fusión (máxima de columna), corrida hasta la hora de este cuadro
+        listas = F.para_ajuste(pedido.listo() if pedido is not None else [], bt13, fl, ts.timestamp() + 380, (R._modelo() or {}).get("cerros"))
+        previa = anterior if edad_ant < 120 and (anterior or {}).get("ref") == "SINARAME" else None
+        ajuste = R.ajuste_en_vivo(dz, listas, bt13, previa, edad_ant) if listas else None
+        if ajuste: ajuste["ref"] = "SINARAME"
         if ajuste:
             ajuste["t"] = int(ts.timestamp())
     except Exception as e:
         print("radar satelital: sin ajuste en vivo:", e)
-    if ajuste is None and anterior and anterior.get("ref") == "COLMAX" and 0 <= edad_ant < 120:
+    if ajuste is None and anterior and anterior.get("ref") == "SINARAME" and 0 <= edad_ant < 120:
         ajuste = anterior
     if ajuste:
         dz, peso_aj = R.aplicar_ajuste(dz, ajuste, (ts.timestamp() - ajuste.get("t", ts.timestamp())) / 60.0)

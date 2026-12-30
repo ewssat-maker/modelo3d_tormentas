@@ -392,45 +392,6 @@ def radar_a_grilla(f, alcance_km=240.0):
     return out
 
 
-def referencia_colmax(backend, t, obtener):
-    """Máxima de columna (barrido de 236 km) más reciente de cada radar, a no más de 15 min antes de `t`, por las rutas
-    públicas del servidor (historial + teselas). El barrido de 0,5° no sirve de referencia: los cerros lo tapan y llega
-    casi vacío. Devuelve [{radar, t, grilla}] sin los puntos donde ese radar ve cerros (máscara guardada en el modelo)."""
-    import io, datetime as dt
-    from PIL import Image
-    out, z = [], 7; n = 2 ** z
-    masc = (_modelo() or {}).get("cerros", {})
-    for code in ("RMA11", "RMA20", "RMA15"):
-        try:
-            r = obtener(f"{backend}/api/radar/{code}/historial", params={"campo": "COLMAX"}, timeout=30); r.raise_for_status()
-            obs = []
-            for o in r.json().get("observaciones", []):
-                to = dt.datetime.fromisoformat(str(o["observation_time"]).replace("Z", "+00:00")).timestamp()
-                if t - 900 <= to <= t + 480 and float(o.get("radar_coverage_m") or 0) <= 240000 and str(o.get("vol_nr", "01")) != "04":
-                    obs.append((to, o))
-            if not obs: continue
-            to, o = max(obs, key=lambda x: x[0]); b = o["bbox"]
-            fx = lambda lo: (lo + 180) / 360 * n
-            fy = lambda la: (1 - math.asinh(math.tan(math.radians(la))) / math.pi) / 2 * n
-            x0, x1, y0, y1 = int(fx(b["min_lon"])), int(fx(b["max_lon"])), int(fy(b["max_lat"])), int(fy(b["min_lat"]))
-            mos = np.zeros(((y1 - y0 + 1) * 256, (x1 - x0 + 1) * 256, 4), np.uint8)
-            for ty in range(y0, y1 + 1):
-                for tx in range(x0, x1 + 1):
-                    q = obtener(f"{backend}/api/radar/tile/{o['id']}/{z}/{tx}/{ty}.png", timeout=30); q.raise_for_status()
-                    im = np.asarray(Image.open(io.BytesIO(q.content)).convert("RGBA"))
-                    if im.shape[:2] == (256, 256):
-                        mos[(ty - y0) * 256:(ty - y0 + 1) * 256, (tx - x0) * 256:(tx - x0 + 1) * 256] = im
-            lat_de = lambda y: math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n))))
-            g = png_a_grilla(mos, {"min_lon": x0 / n * 360 - 180, "max_lon": (x1 + 1) / n * 360 - 180,
-                                   "max_lat": lat_de(y0), "min_lat": lat_de(y1 + 1)}, code)
-            if code in masc:
-                g[np.unpackbits(masc[code])[:g.size].reshape(g.shape).astype(bool)] = np.nan
-            out.append({"radar": code, "t": int(to), "grilla": g})
-        except Exception as e:
-            print("ajuste en vivo: sin COLMAX de", code, type(e).__name__, e)
-    return out
-
-
 def png_a_grilla(png, bbox, radar, alcance_km=236.0):
     """PNG de radar tal como está en radar_frames_raw (colores de la escala de dBZ, filas equiespaciadas en Mercator)
     → grilla del satélite: máximo de los píxeles de cada celda. 0 = sin eco, NaN = fuera del alcance."""
