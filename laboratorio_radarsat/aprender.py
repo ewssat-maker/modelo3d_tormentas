@@ -5,6 +5,7 @@ Uso diario (GitHub Actions, aprender.yml):  python3 -m laboratorio_radarsat.apre
   3. compara candidato y modelo actual en los cuadros nuevos, que ninguno de los dos vio;
   4. reemplaza fusion_ml.pkl solo si mejora, guardando el anterior en CARPETA/modelos/ para poder volver;
   5. suma las muestras nuevas a CARPETA/muestras/.
+Las estaciones (todas las redes) corrigen la verdad en su lugar: ver con_estaciones.
 La verdad usa dos fuentes, SINARAME y MapaSMN, pero MapaSMN cuenta solo en los radares donde ya demostró coincidir con lluvia (dos_fuentes.py).
 Para volver atrás:  python3 -m laboratorio_radarsat.aprender CARPETA --volver [AAAAMMDDHHMM]"""
 import sys, os, glob, json, pickle, shutil, datetime as dt, numpy as np
@@ -78,6 +79,31 @@ def referencia_mapasmn(backend, t):
         print("sin MapaSMN:", type(e).__name__, e); return []
 
 
+def con_estaciones(y, est, rayos, radio_km=3.0):
+    """Corrige la verdad del radar con la lluvia de 30 min de los pluviómetros, solo alrededor de cada uno. Devuelve (y, cuentas).
+      · midió 0, sin rayos encima y el radar ve ≥ 30 dBZ → dudoso: ese lugar no se usa para aprender ni para evaluar;
+      · llovió ≥ 3 mm y el radar no ve nada a 6 km → se le escapó: vale el pluviómetro;
+      · donde el radar no llega → vale el pluviómetro (0, o los dBZ de su intensidad si llovió ≥ 1 mm)."""
+    y = y.copy(); n = {"dudosos": 0, "radar_no_vio": 0, "sin_radar": 0}
+    for e in est or []:
+        try: la, lo, mm = float(e["lat"]), float(e["lon"]), float(e["mm30"])
+        except (KeyError, TypeError, ValueError): continue
+        d = np.hypot((F.LAT - la) * 110.6, (F.LON - lo) * 111.3 * np.cos(np.radians(la))); m = d < radio_km
+        if not m.any(): continue
+        con = np.isfinite(y[m]); dbz = float(min(50.0, 10 * np.log10(300 * (2 * mm) ** 1.4))) if mm > 0 else 0.0
+        if not con.any():
+            if mm == 0 or mm >= 1: y[m] = dbz; n["sin_radar"] += 1
+        elif mm == 0:
+            if np.nanmax(y[m]) >= 30 and (rayos is None or np.nanmax(rayos[d < 10]) < 5): y[m] = np.nan; n["dudosos"] += 1
+        elif mm >= 3:
+            c = y[d < 6]; c = c[np.isfinite(c)]
+            if c.size and c.max() < 18: y[m] = dbz; n["radar_no_vio"] += 1
+    return y, n
+
+
+CUENTA = {}                                               # cuántas veces intervino una estación en la corrida (solo totales)
+
+
 def armar(k, backend, cal=None, pares=None):
     """Un cuadro del satélite → (X con el radar atrasado como en vivo, verdad). None si falta algo.
     `cal`: qué radares de MapaSMN están validados. `pares`: lista donde se dejan las dos fuentes de la misma hora para compararlas."""
@@ -99,6 +125,10 @@ def armar(k, backend, cal=None, pares=None):
         if a and b and pares is not None: pares.append((q, a[1], b[1]))
         v = D2.combinar(a and a[1], b and b[1], (cal or {}).get(q))
         if v is not None: y = np.fmax(y, v)
+    try:
+        y, n = con_estaciones(y, R.estaciones_30min(backend, to + 600, os.environ.get("MODELO3D_TOKEN", "")), s["rayos"])
+        for q, v in n.items(): CUENTA[q] = CUENTA.get(q, 0) + v
+    except Exception as e: print("sin estaciones:", type(e).__name__)           # nunca frena el aprendizaje
     return F.rasgos(dz, s["bt13"], s["bt13_prev"], s["rayos"], h, fl, list(rs.values()), to, cer), y
 
 
@@ -138,7 +168,7 @@ def dia(carpeta, horas, backend, cuadros=None):
                 c = armar(int(ts.timestamp()), backend, cal, pares)
                 if c: cuadros.append((int(ts.timestamp()),) + c)
             except Exception as e: print("cuadro salteado", ts, type(e).__name__, e)
-    inf = {"id": f"{ahora:%Y%m%d%H%M}", "cuadros": len(cuadros), "cambia": False, "motivo": "sin cuadros nuevos"}
+    inf = {"id": f"{ahora:%Y%m%d%H%M}", "cuadros": len(cuadros), "estaciones": dict(CUENTA), "cambia": False, "motivo": "sin cuadros nuevos"}
     if cuadros:
         M = cargar_muestras(carpeta); act = F.modelo(); inf["motivo"] = "primeras muestras, todavía no hay con qué entrenar"
         if M is not None and act:

@@ -346,9 +346,8 @@ def generar_radar(fs, ts, k13, kprev=None):
     # estaciones: lluvia de los últimos 30 min ya guardada en la base (el backend no consulta a WU para esto)
     n_est = 0
     try:
-        r = requests.get(f"{BACKEND}/api/goes/radar/estaciones", params={"t": int(ts.timestamp())}, timeout=20)
-        if r.ok:
-            est = r.json().get("estaciones")
+        est = R.estaciones_30min(BACKEND, ts.timestamp(), _tok())
+        if est is not None:
             dz, n_est = R.corregir_estaciones(dz, lat2d, lon2d, est, ry); dz_v, _ = R.corregir_estaciones(dz_v, lat2d, lon2d, est, ry)
     except Exception as e:
         print("radar satelital: sin datos de estaciones:", e)

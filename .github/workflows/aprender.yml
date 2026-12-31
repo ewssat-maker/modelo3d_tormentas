@@ -33,7 +33,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.13", cache: pip}
       - run: pip install -r requirements.txt
-      - env: {BACKEND_URL: "${{ secrets.BACKEND_URL }}", VOLVER: "${{ inputs.volver }}"}
+      - env: {BACKEND_URL: "${{ secrets.BACKEND_URL }}", MODELO3D_TOKEN: "${{ secrets.MODELO3D_TOKEN }}", VOLVER: "${{ inputs.volver }}"}
         run: |
           if [ "$VOLVER" = ultimo ]; then python -m laboratorio_radarsat.aprender aprendizaje --volver
           elif [ -n "$VOLVER" ]; then python -m laboratorio_radarsat.aprender aprendizaje --volver "$VOLVER"

@@ -304,6 +304,20 @@ def reflectividad_entrenada(bt13, bt08=None, bt14=None, bt15=None, rayos=None, k
     return dz
 
 
+def estaciones_30min(backend, t, token=""):
+    """[{lat, lon, mm30}] de las estaciones confiables, o None. Con la clave del proceso suma las privadas; si no se puede, usa las
+    públicas. Este repositorio es público: no imprimir nunca posiciones ni valores."""
+    import requests
+    rutas = [("estaciones_todas", {"X-Token": token})] if token else []
+    for ruta, cab in rutas + [("estaciones", {})]:
+        try:
+            r = requests.get(f"{backend}/api/goes/radar/{ruta}", params={"t": int(t)}, headers=cab, timeout=20)
+            if r.ok: return r.json().get("estaciones")
+        except Exception as e:
+            print("estaciones:", ruta, type(e).__name__)
+    return None
+
+
 def corregir_estaciones(dz, lat2d, lon2d, estaciones, rayos=None, radio_km=10.0, techo=22.0):
     """Baja el eco alrededor de estaciones que no midieron lluvia en los últimos 30 min (lista de {lat, lon, mm30}).
     Junto a la estación el eco queda como máximo en `techo` dBZ y vuelve al original a `radio_km`.
