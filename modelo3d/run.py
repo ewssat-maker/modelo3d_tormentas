@@ -2,9 +2,9 @@
 import os, json, datetime as dt, requests, numpy as np
 from . import termo, celda, fuentes
 
-RADARES = {"RMA11": (-26.85, -65.2), "RMA20": (-31.4, -64.2), "RMA7": (-26.8, -60.5)}  # ref. aproximada; sondeo por celda
+RADARES = ("RMA11", "RMA20", "RMA15")      # Termas de Río Hondo, Las Lajitas, Patquía (los mismos que usa el Radar NOA)
 
-def correr(radares=("RMA11", "RMA20", "RMA7"), usar_satelite=True):
+def correr(radares=RADARES, usar_satelite=True):
     resultado = {"generado_utc": dt.datetime.utcnow().isoformat() + "Z", "aviso": "Estructura estimada (modelo), no medición del barrido vertical", "radares": {}}
     for rd in radares:
         try:
