@@ -1,0 +1,31 @@
+name: sondeos-noa
+on:
+  # Va detrás de goes-imagenes (cada 10 min, la dispara cron-job.org) porque el schedule de Actions no es confiable. Solo trabaja cuando hay un
+  # sondeo pendiente (9 y 21 h de Argentina); si uno falla, lo reintenta la vuelta siguiente, hasta 48 h.
+  workflow_run: {workflows: [goes-imagenes], types: [completed]}
+  workflow_dispatch: {}
+permissions: {contents: read}
+concurrency: {group: sondeos-noa, cancel-in-progress: false}
+jobs:
+  toca:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs: {si: "${{ steps.v.outputs.si }}"}
+    steps:
+      - id: v
+        env: {B: "${{ secrets.BACKEND_URL }}", T: "${{ secrets.MODELO3D_TOKEN }}"}
+        run: |
+          N=$(curl -sf -m 60 -H "X-Token: $T" "${B%/}/api/sondeos/pendientes" | jq '.pendientes|length') || N=0
+          echo "pendientes: ${N:-0}"; if [ "${N:-0}" -gt 0 ]; then echo "si=1" >> "$GITHUB_OUTPUT"; fi
+  calcular:
+    needs: toca
+    if: needs.toca.outputs.si == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install --quiet numpy requests eccodes
+      - run: python -m modelo3d.sondeos
+        env: {BACKEND_URL: "${{ secrets.BACKEND_URL }}", MODELO3D_TOKEN: "${{ secrets.MODELO3D_TOKEN }}"}
